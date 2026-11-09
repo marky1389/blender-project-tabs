@@ -14,11 +14,12 @@ from collections import Counter
 from contextlib import contextmanager
 from dataclasses import dataclass, field
 from itertools import chain, islice
+from types import SimpleNamespace
 from uuid import uuid4
 
 import bpy
 from bpy.app.handlers import persistent
-from bpy.props import BoolProperty, IntProperty, StringProperty
+from bpy.props import BoolProperty, EnumProperty, IntProperty, StringProperty
 from bpy.types import Operator, Panel
 
 
@@ -57,6 +58,10 @@ _preload_label = ""
 _preload_status = ""
 _tab_page = 0
 _TABS_PER_PAGE = 12
+_quit_review = None
+_quit_keymap = None
+_quit_menu = None
+_reviewed_exit = False
 
 
 def _project_path(path):
@@ -86,7 +91,12 @@ def _loading_tab(tab):
 
 def _file_stamp(path, *, follow_symlinks=True):
     try:
-        return _stat_stamp(os.stat(path, follow_symlinks=follow_symlinks))
+        if follow_symlinks:
+            return _stat_stamp(os.stat(path))
+        with _open_draft(path) as (_, opened):
+            # Windows can report creation time for a path and change time
+            # for its descriptor. Use the same API at every draft check.
+            return _stat_stamp(opened)
     except OSError:
         return None
 
@@ -95,6 +105,21 @@ def _stat_stamp(info):
     if not stat.S_ISREG(info.st_mode) or not info.st_size:
         return None
     return info.st_dev, info.st_ino, info.st_size, info.st_mtime_ns, info.st_ctime_ns
+
+
+@contextmanager
+def _open_draft(path):
+    entry = os.lstat(path)
+    if not stat.S_ISREG(entry.st_mode):
+        raise OSError("The project draft is not a regular file.")
+    flags = os.O_RDONLY | getattr(os, "O_BINARY", 0)
+    flags |= getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_NONBLOCK", 0)
+    descriptor = os.open(path, flags)
+    with os.fdopen(descriptor, "rb") as original:
+        opened = os.fstat(descriptor)
+        if not stat.S_ISREG(opened.st_mode) or not os.path.samestat(entry, opened):
+            raise OSError("The project draft changed before it could be copied.")
+        yield original, opened
 
 
 def _draft_root():
@@ -169,15 +194,18 @@ def _native_autosave_belongs_to(source, origins):
 
 
 def _copy_draft_bytes(source, destination, stamp, *, sync=False):
-    with open(source, "rb") as original, open(destination, "wb") as target:
-        if _stat_stamp(os.fstat(original.fileno())) != stamp:
+    with _open_draft(source) as (original, opened):
+        if stamp is None or _stat_stamp(opened) != stamp:
             raise OSError("The project draft changed before it could be copied.")
-        shutil.copyfileobj(original, target, length=1024 * 1024)
-        target.flush()
-        if sync:
-            os.fsync(target.fileno())
-        if os.fstat(target.fileno()).st_size != stamp[2]:
-            raise OSError("Could not verify the copied project draft.")
+        with open(destination, "wb") as target:
+            shutil.copyfileobj(original, target, length=1024 * 1024)
+            target.flush()
+            if sync:
+                os.fsync(target.fileno())
+            if os.fstat(target.fileno()).st_size != stamp[2]:
+                raise OSError("Could not verify the copied project draft.")
+        if _stat_stamp(os.fstat(original.fileno())) != stamp:
+            raise OSError("The project draft changed while it was being copied.")
     if _file_stamp(source, follow_symlinks=False) != stamp:
         raise OSError("The project draft changed while it was being copied.")
 
@@ -487,7 +515,10 @@ def _stop_preload_before_save(_filepath):
 
 @persistent
 def _load_post(filepath):
-    global _active, _recovered, _history_changed, _load_generation, _catalog_pending, _tab_page
+    global _active, _recovered, _history_changed, _load_generation, _catalog_pending, _tab_page, _quit_review
+
+    if _load_target is None:
+        _quit_review = None
 
     path = _project_path(bpy.data.filepath)
     target = _load_target if _load_target is not None and _load_target.path == path else None
@@ -1044,6 +1075,341 @@ class PROJECT_TABS_OT_draft_folder(Operator):
             return {"CANCELLED"}
 
 
+@dataclass
+class _QuitReview:
+    pending: list[Project]
+    total: int
+    source: tuple
+    save_action: str = ""
+    reviewed: set[Project] = field(default_factory=set)
+
+
+def _quit_source():
+    return _active, _load_generation, _project_path(bpy.data.filepath)
+
+
+def _unsaved_tabs():
+    pending = [tab for tab in _tabs if tab is not _active and tab.draft_dirty]
+    if _active is not None and (_project_has_edits() or (pending and (_images_have_edits() or _catalog_pending))):
+        pending.insert(0, _active)
+    return pending
+
+
+def _check_quit_source(review):
+    if review is not _quit_review or review.source != _quit_source():
+        raise RuntimeError("The active project changed. Start Quit again to review the current tabs.")
+
+
+def _check_quit_context(context):
+    if context.mode != "OBJECT":
+        raise RuntimeError("Return to Object Mode before reviewing unsaved tabs.")
+    if _images_have_edits():
+        raise RuntimeError("Save or pack edited images before reviewing unsaved tabs.")
+    if _catalogs_need_attention(context):
+        raise RuntimeError("Check or save asset catalogs in the Local Asset Browser before quitting.")
+
+
+def _quit_checkpoint(context):
+    _check_quit_context(context)
+    _stop_preload_before_save(None)
+    _snapshot_active(dirty=_project_has_edits() or _active.draft_dirty)
+
+
+def _schedule_quit_review():
+    if not bpy.app.timers.is_registered(_continue_quit_review):
+        bpy.app.timers.register(_continue_quit_review, first_interval=0.1)
+
+
+def _advance_quit_review(review):
+    review.reviewed.add(review.pending.pop(0))
+    review.source = _quit_source()
+    review.save_action = ""
+    _schedule_quit_review()
+
+
+def _continue_quit_review():
+    global _quit_review, _reviewed_exit
+    review = _quit_review
+    if review is None:
+        return None
+    context = bpy.context
+    window = next((win for win in context.window_manager.windows if win.parent is None), None)
+    if window is None:
+        _quit_review = None
+        return None
+    areas = window.screen.areas
+    area = next((item for item in areas if item.type == "VIEW_3D"), areas[0] if areas else None)
+    region = next((item for item in area.regions if item.type == "WINDOW"), None) if area else None
+    with context.temp_override(window=window, area=area, region=region):
+        try:
+            _check_quit_source(review)
+            if not _can_change(context):
+                raise RuntimeError("Blender is busy. Quit again after it finishes.")
+            if review.save_action:
+                tab = review.pending[0]
+                if tab is not _active:
+                    raise RuntimeError("The project selected for saving is no longer active.")
+                _check_quit_context(context)
+                if not tab.path or review.save_action == "SAVE_AS":
+                    result = bpy.ops.project_tabs.quit_save_as("INVOKE_DEFAULT")
+                    if "RUNNING_MODAL" not in result:
+                        raise RuntimeError("Blender could not open Save As.")
+                else:
+                    _check_original(tab)
+                    if os.path.lexists(tab.path + "@"):
+                        raise OSError("Blender's temporary save path is occupied. Use Save As to keep your work.")
+                    before = tab.file_stamp
+                    result = bpy.ops.wm.save_mainfile("EXEC_DEFAULT", filepath=tab.path)
+                    if "FINISHED" not in result or tab.file_stamp is None or tab.file_stamp == before:
+                        raise RuntimeError("Blender did not confirm the save. Your quit review was paused.")
+                    # A running timer must return an interval to run again.
+                    _advance_quit_review(review)
+                    return 0.1
+            else:
+                if not review.pending:
+                    review.pending.extend(tab for tab in _unsaved_tabs() if tab not in review.reviewed)
+                    review.total += len(review.pending)
+                if not review.pending:
+                    _check_quit_context(context)
+                    if _project_has_edits():
+                        # Another window or add-on can edit the active file while
+                        # a review dialog is open. Retain its latest state.
+                        _quit_checkpoint(context)
+                    _quit_review = None
+                    _reviewed_exit = "FINISHED" in bpy.ops.wm.quit_blender("EXEC_DEFAULT")
+                    return None
+                result = bpy.ops.project_tabs.quit_step("INVOKE_DEFAULT")
+                if "RUNNING_MODAL" not in result:
+                    raise RuntimeError("Blender could not display the quit review.")
+        except (OSError, RuntimeError) as error:
+            _quit_review = None
+            message = str(error).strip()
+            context.window_manager.popup_menu(
+                lambda menu, _: menu.layout.label(text=message), title="Quit Paused", icon="ERROR"
+            )
+    return None
+
+
+class PROJECT_TABS_OT_quit(Operator):
+    bl_idname = "project_tabs.quit"
+    bl_label = "Review Tabs and Quit"
+    bl_description = "Review unsaved project tabs before quitting Blender"
+    bl_options = {"INTERNAL"}
+
+    @classmethod
+    def poll(cls, context):
+        return _can_change(context)
+
+    def execute(self, context):
+        global _quit_review
+        if _quit_review is not None:
+            self.report({"WARNING"}, "Finish or cancel the current quit review first.")
+            return {"CANCELLED"}
+        if bpy.app.version < (5, 2, 0) or _active is None:
+            return bpy.ops.wm.quit_blender("INVOKE_DEFAULT")
+        pending = _unsaved_tabs()
+        if not pending:
+            return bpy.ops.wm.quit_blender("INVOKE_DEFAULT")
+        _quit_review = _QuitReview(pending, len(pending), _quit_source())
+        try:
+            if "RUNNING_MODAL" not in bpy.ops.project_tabs.quit_step("INVOKE_DEFAULT"):
+                raise RuntimeError("Blender could not display the quit review.")
+        except RuntimeError as error:
+            _quit_review = None
+            self.report({"ERROR"}, str(error))
+            return {"CANCELLED"}
+        return {"FINISHED"}
+
+
+class PROJECT_TABS_OT_quit_step(Operator):
+    bl_idname = "project_tabs.quit_step"
+    bl_label = "Review Unsaved Tab"
+    bl_options = {"INTERNAL"}
+
+    action: EnumProperty(
+        items=(
+            ("SAVE", "Save", "Save the project to its current path, or name an Untitled project"),
+            ("SAVE_AS", "Save As", "Save the project to a new .blend file"),
+            ("KEEP", "Keep Draft", "Keep the local recovery draft without writing the project file"),
+        ),
+        options={"SKIP_SAVE"},
+    )
+
+    def invoke(self, context, _event):
+        review = _quit_review
+        if review is None or not review.pending:
+            return {"CANCELLED"}
+        self._review = review
+        self._tab = review.pending[0]
+        self.action = "SAVE"
+        step = review.total - len(review.pending) + 1
+        return context.window_manager.invoke_props_dialog(
+            self, width=495, title=f"Unsaved Tab {step} of {review.total}",
+            confirm_text="Continue", cancel_default=True,
+        )
+
+    def draw(self, _context):
+        self.layout.label(text=self._tab.label, icon="FILE_BLEND", translate=False)
+        self.layout.label(text=self._tab.path or "Untitled project", translate=False)
+        self.layout.prop(self, "action", expand=True)
+
+    def execute(self, context):
+        global _quit_review
+        review = getattr(self, "_review", None)
+        if review is None or review is not _quit_review:
+            return {"CANCELLED"}
+        tab = self._tab
+        try:
+            _check_quit_source(review)
+            if tab not in _tabs or review.pending[0] is not tab:
+                raise RuntimeError("The tab list changed. Start Quit again to review it.")
+            if self.action == "KEEP":
+                if tab is _active:
+                    _quit_checkpoint(context)
+                elif tab.draft_stamp is None or _file_stamp(tab.draft_path, follow_symlinks=False) != tab.draft_stamp:
+                    raise OSError("The draft is missing or changed. Use Open Draft Folder to check recovery files.")
+                _advance_quit_review(review)
+            else:
+                if tab is not _active:
+                    _check_draft(tab)
+                    _quit_checkpoint(context)
+                    if "FINISHED" not in _load_tab(tab):
+                        raise RuntimeError("Blender could not restore the tab for saving.")
+                    review.source = _quit_source()
+                review.save_action = self.action
+                _schedule_quit_review()
+        except (OSError, RuntimeError) as error:
+            _quit_review = None
+            self.report({"ERROR"}, str(error))
+            return {"CANCELLED"}
+        return {"FINISHED"}
+
+    def cancel(self, _context):
+        global _quit_review
+        if getattr(self, "_review", None) is _quit_review:
+            _quit_review = None
+
+
+class PROJECT_TABS_OT_quit_save_as(Operator):
+    bl_idname = "project_tabs.quit_save_as"
+    bl_label = "Save Tab As"
+    bl_options = {"INTERNAL"}
+
+    filepath: StringProperty(subtype="FILE_PATH", options={"SKIP_SAVE"})
+    directory: StringProperty(subtype="DIR_PATH", options={"HIDDEN", "SKIP_SAVE"})
+    filename: StringProperty(subtype="FILE_NAME", options={"HIDDEN", "SKIP_SAVE"})
+    filter_glob: StringProperty(default="*.blend", options={"HIDDEN", "SKIP_SAVE"})
+    filter_blender: BoolProperty(default=True, options={"HIDDEN", "SKIP_SAVE"})
+    check_existing: BoolProperty(default=True, options={"HIDDEN", "SKIP_SAVE"})
+
+    def invoke(self, context, _event):
+        self._review = _quit_review
+        if self._review is None or not self._review.save_action:
+            return {"CANCELLED"}
+        if _active.path:
+            self.filepath = _active.path
+        else:
+            self.filename = "Untitled.blend"
+        context.window_manager.fileselect_add(self)
+        return {"RUNNING_MODAL"}
+
+    def execute(self, context):
+        global _quit_review
+        review = getattr(self, "_review", None)
+        if review is None or review is not _quit_review:
+            return {"CANCELLED"}
+        try:
+            _check_quit_source(review)
+            _check_quit_context(context)
+            path = os.path.join(self.directory, self.filename) if self.directory and self.filename else self.filepath
+            if not path:
+                raise OSError("Choose a new .blend destination before continuing.")
+            path = bpy.path.ensure_ext(_project_path(path), ".blend")
+            if not _native_path_fits(path + "@") or os.path.lexists(path) or os.path.lexists(path + "@"):
+                raise OSError("Choose a new .blend path that is available and fits Blender's path limit.")
+            result = bpy.ops.wm.save_as_mainfile("EXEC_DEFAULT", filepath=path, relative_remap=True)
+            if "FINISHED" not in result or _active.path != path or _active.file_stamp is None:
+                raise RuntimeError("Blender did not confirm Save As. Your quit review was paused.")
+            _advance_quit_review(review)
+        except (OSError, RuntimeError) as error:
+            _quit_review = None
+            self.report({"ERROR"}, str(error))
+            return {"CANCELLED"}
+        return {"FINISHED"}
+
+    def cancel(self, _context):
+        global _quit_review
+        if getattr(self, "_review", None) is _quit_review:
+            _quit_review = None
+
+
+@persistent
+def _checkpoint_on_native_exit(is_user_exit):
+    # Native window and OS quit requests bypass Python operators. The exit
+    # callback cannot delay shutdown, but it can keep a fresh private copy.
+    if not is_user_exit or _reviewed_exit or _active is None or not _project_has_edits():
+        return
+    try:
+        _quit_checkpoint(bpy.context)
+    except (OSError, RuntimeError) as error:
+        print(f"Project Tabs could not checkpoint the active tab before native exit: {error}")
+
+
+class _QuitMenuLayout:
+    def __init__(self, layout):
+        object.__setattr__(self, "_layout", layout)
+
+    def __getattr__(self, name):
+        return getattr(self._layout, name)
+
+    def __setattr__(self, name, value):
+        setattr(self._layout, name, value)
+
+    def operator(self, operator, *args, **kwargs):
+        if operator == "wm.quit_blender":
+            operator = PROJECT_TABS_OT_quit.bl_idname
+        return self._layout.operator(operator, *args, **kwargs)
+
+
+def _register_quit_routes():
+    global _quit_keymap, _quit_menu
+    keyconfig = bpy.context.window_manager.keyconfigs.addon
+    if keyconfig is not None:
+        keymap = keyconfig.keymaps.new(name="Window", space_type="EMPTY")
+        item = keymap.keymap_items.new(PROJECT_TABS_OT_quit.bl_idname, "Q", "PRESS", ctrl=True, head=True)
+        _quit_keymap = keymap, item
+
+    # Preserve Blender's current File menu and every third-party callback.
+    callbacks = bpy.types.TOPBAR_MT_file._dyn_ui_initialize()
+    for index, original in enumerate(callbacks):
+        if getattr(original, "__qualname__", "") != "TOPBAR_MT_file.draw":
+            continue
+
+        def draw(menu, context):
+            original(SimpleNamespace(layout=_QuitMenuLayout(menu.layout)), context)
+
+        callbacks[index] = draw
+        _quit_menu = callbacks, original, draw
+        break
+
+
+def _unregister_quit_routes():
+    global _quit_keymap, _quit_menu, _quit_review, _reviewed_exit
+    if _quit_keymap is not None:
+        keymap, item = _quit_keymap
+        keymap.keymap_items.remove(item)
+        _quit_keymap = None
+    if _quit_menu is not None:
+        callbacks, original, draw = _quit_menu
+        if draw in callbacks:
+            callbacks[callbacks.index(draw)] = original
+        _quit_menu = None
+    if bpy.app.timers.is_registered(_continue_quit_review):
+        bpy.app.timers.unregister(_continue_quit_review)
+    _quit_review = None
+    _reviewed_exit = False
+
+
 def _draw_tab_context_menu(self, context):
     button = getattr(context, "button_operator", None)
     if button is None or button.bl_rna.identifier != "PROJECT_TABS_OT_switch":
@@ -1128,6 +1494,11 @@ class TOPBAR_PT_project_tabs(Panel):
         actions.operator(PROJECT_TABS_OT_open.bl_idname, text="Open Project", icon="FILE_FOLDER")
         actions.operator(PROJECT_TABS_OT_new.bl_idname, text="New Project", icon="ADD")
         layout.operator(PROJECT_TABS_OT_draft_folder.bl_idname, icon="RECOVER_LAST")
+        if bpy.app.version >= (5, 2, 0):
+            unsaved = sum(tab is not _active and tab.draft_dirty for tab in _tabs) + int(_project_has_edits())
+            if unsaved > 1:
+                layout.label(text=f"{unsaved} unsaved project tabs", icon="INFO", translate=False)
+            layout.operator(PROJECT_TABS_OT_quit.bl_idname, icon="QUIT")
         layout.separator()
 
         dirty = _project_has_edits()
@@ -1181,6 +1552,9 @@ _CLASSES = (
     PROJECT_TABS_OT_nickname,
     PROJECT_TABS_OT_preload,
     PROJECT_TABS_OT_draft_folder,
+    PROJECT_TABS_OT_quit,
+    PROJECT_TABS_OT_quit_step,
+    PROJECT_TABS_OT_quit_save_as,
     TOPBAR_PT_project_tabs,
 )
 
@@ -1200,6 +1574,9 @@ def register():
     bpy.types.TOPBAR_HT_upper_bar.prepend(_draw_topbar)
     bpy.types.FILEBROWSER_HT_header.append(_draw_asset_browser)
     bpy.types.UI_MT_button_context_menu.prepend(_draw_tab_context_menu)
+    if bpy.app.version >= (5, 2, 0) and not bpy.app.background:
+        _register_quit_routes()
+        bpy.app.handlers.exit_pre.append(_checkpoint_on_native_exit)
     if hasattr(bpy.data, "filepath"):
         _initialize()
     else:
@@ -1213,6 +1590,9 @@ def unregister():
     bpy.types.UI_MT_button_context_menu.remove(_draw_tab_context_menu)
     bpy.types.TOPBAR_HT_upper_bar.remove(_draw_topbar)
     bpy.types.FILEBROWSER_HT_header.remove(_draw_asset_browser)
+    _unregister_quit_routes()
+    if hasattr(bpy.app.handlers, "exit_pre") and _checkpoint_on_native_exit in bpy.app.handlers.exit_pre:
+        bpy.app.handlers.exit_pre.remove(_checkpoint_on_native_exit)
     if bpy.app.timers.is_registered(_initialize):
         bpy.app.timers.unregister(_initialize)
     if bpy.app.timers.is_registered(_remember_preload_assets):

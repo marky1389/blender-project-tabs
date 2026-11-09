@@ -60,6 +60,20 @@ Blender exits. Edits made after the last checkpoint remain in the active
 Blender project until the next switch or save, with Blender's normal autosave
 handling active work.
 
+## Review unsaved tabs before quitting
+
+On Blender 5.2 or newer, **File → Quit**, **Ctrl+Q**, and **Review Tabs and
+Quit** in the tab dropdown show each unsaved project in order. Choose **Save**
+to write it, **Save As** to choose a new `.blend` path, or **Keep Draft** to
+leave its checkpoint available in the Draft Folder. **Cancel** stops quitting.
+An Untitled project opens the Save As file browser when you choose Save.
+If a save or checkpoint fails, the review stops and Blender stays open.
+
+Native window-close requests and the macOS application menu or **Cmd+Q** go
+through Blender's own quit workflow. Inactive checkpoints remain available.
+On a normal native exit, Project Tabs also tries to checkpoint the live tab
+when it can do so safely. Use **File → Quit** for the full review on macOS.
+
 Automatic Python script execution is disabled when the add-on loads a file
 from a tab. If a trusted project requires auto-run scripts or scripted drivers,
 open it through Blender's native File → Open and use Blender's trust controls.
