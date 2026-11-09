@@ -13,14 +13,20 @@ from bpy.types import Operator, Panel
 @dataclass(eq=False)
 class Project:
     path: str
+    nickname: str = ""
+
+    @property
+    def file_label(self):
+        return os.path.splitext(os.path.basename(self.path))[0] if self.path else "Untitled"
 
     @property
     def label(self):
-        return os.path.splitext(os.path.basename(self.path))[0] if self.path else "Untitled"
+        return self.nickname or self.file_label
 
 
 _tabs = []
 _active = None
+_recovered = False
 
 
 def _project_path(path):
@@ -40,10 +46,13 @@ def _redraw_topbar():
 
 
 @persistent
-def _load_post(_filepath):
-    global _active
+def _load_post(filepath):
+    global _active, _recovered
 
     path = _project_path(bpy.data.filepath)
+    # Recover reads a backup but restores the original native save path.
+    # Blender can report those recovered edits as clean.
+    _recovered = bool(filepath and _project_path(filepath) != path)
     if _active and not _active.path:
         _tabs.remove(_active)
     tab = _find(path)
@@ -55,16 +64,19 @@ def _load_post(_filepath):
 
 
 @persistent
-def _save_post(_filepath):
-    global _active
+def _save_post(filepath):
+    global _active, _recovered
 
     # Save Copy leaves this native path unchanged. Save As updates it.
     path = _project_path(bpy.data.filepath)
+    if path and _project_path(filepath) == path:
+        _recovered = False
     if _active is None or not path or path == _active.path:
         return
 
     tab = _find(path)
     if tab is not None and tab is not _active:
+        tab.nickname = _active.nickname or tab.nickname
         _tabs.remove(_active)
         _active = tab
     _active.path = path
@@ -77,7 +89,7 @@ def _initialize():
 
 
 def _has_edits():
-    return bpy.data.is_dirty or any(image.is_dirty for image in bpy.data.images)
+    return _recovered or bpy.data.is_dirty or any(image.is_dirty for image in bpy.data.images)
 
 
 def _can_change(context):
@@ -110,29 +122,30 @@ class _ProjectTransition:
     def poll(cls, context):
         return _can_change(context)
 
-    def _confirm_if_needed(self, context, event):
-        self.discard_confirmed = False
-        if not context.preferences.view.use_save_prompt and _has_edits():
+    def _run(self, context, path, event=None):
+        use_save_prompt = context.preferences.view.use_save_prompt
+        if event is not None:
+            self.discard_confirmed = False
+        if self.discard_confirmed:
+            mode = "EXEC_DEFAULT"
+        elif _recovered or (not use_save_prompt and _has_edits()):
+            if event is None:
+                self.report({"WARNING"}, "Save the current project before switching tabs.")
+                return {"CANCELLED"}
             self.discard_confirmed = True
             return context.window_manager.invoke_confirm(
                 self, event,
                 title="Leave Project Without Saving?",
-                message="This project has unsaved changes. Cancel to save before switching.",
+                message=(
+                    "This project has recovered changes. Cancel to save before switching."
+                    if _recovered else
+                    "This project has unsaved changes. Cancel to save before switching."
+                ),
                 confirm_text="Discard and Continue",
                 icon="WARNING",
             )
-        return self.execute(context)
-
-    def _run(self, context, path):
-        if self.discard_confirmed:
-            mode = "EXEC_DEFAULT"
-        elif context.preferences.view.use_save_prompt:
-            mode = "INVOKE_DEFAULT"
-        elif _has_edits():
-            self.report({"WARNING"}, "Save the current project before switching tabs.")
-            return {"CANCELLED"}
         else:
-            mode = "EXEC_DEFAULT"
+            mode = "INVOKE_DEFAULT" if use_save_prompt else "EXEC_DEFAULT"
 
         try:
             result = _load(path, mode)
@@ -158,20 +171,18 @@ class PROJECT_TABS_OT_switch(_ProjectTransition, Operator):
         return properties.filepath or "Current unsaved project"
 
     def invoke(self, context, event):
-        path = _project_path(self.filepath)
-        if _find(path) is _active:
-            return {"FINISHED"}
-        if not _validate_path(self, path):
-            return {"CANCELLED"}
-        return self._confirm_if_needed(context, event)
+        return self._switch(context, event)
 
     def execute(self, context):
+        return self._switch(context)
+
+    def _switch(self, context, event=None):
         path = _project_path(self.filepath)
-        if _find(path) is _active:
+        if _active is not None and path == _active.path:
             return {"FINISHED"}
         if not _validate_path(self, path):
             return {"CANCELLED"}
-        return self._run(context, path)
+        return self._run(context, path, event)
 
 
 class PROJECT_TABS_OT_open(Operator):
@@ -218,7 +229,7 @@ class PROJECT_TABS_OT_new(_ProjectTransition, Operator):
     bl_description = "Start a new project using Blender's startup file"
 
     def invoke(self, context, event):
-        return self._confirm_if_needed(context, event)
+        return self._run(context, "", event)
 
     def execute(self, context):
         return self._run(context, "")
@@ -279,6 +290,58 @@ class PROJECT_TABS_OT_close(Operator):
         return {"FINISHED"}
 
 
+class PROJECT_TABS_OT_nickname(Operator):
+    bl_idname = "project_tabs.nickname"
+    bl_label = "Nickname Tab"
+    bl_description = "Set a display name for this project tab"
+    bl_options = {"INTERNAL"}
+
+    filepath: StringProperty(subtype="FILE_PATH", options={"HIDDEN", "SKIP_SAVE"})
+    nickname: StringProperty(name="Nickname", maxlen=80, options={"SKIP_SAVE"})
+
+    @classmethod
+    def poll(cls, context):
+        return _can_change(context)
+
+    def invoke(self, context, _event):
+        tab = _find(_project_path(self.filepath))
+        if tab is None:
+            return {"CANCELLED"}
+        self._tab = tab
+        self.nickname = tab.nickname
+        return context.window_manager.invoke_props_dialog(self)
+
+    def draw(self, _context):
+        field = self.layout.row()
+        field.activate_init = True
+        field.prop(self, "nickname")
+        self.layout.label(text="Leave blank to use the file name.")
+
+    def execute(self, _context):
+        tab = getattr(self, "_tab", None)
+        if tab is None:
+            tab = _find(_project_path(self.filepath))
+        if tab is None or tab not in _tabs:
+            return {"CANCELLED"}
+        tab.nickname = self.nickname.strip()
+        _redraw_topbar()
+        return {"FINISHED"}
+
+
+def _draw_tab_context_menu(self, context):
+    button = getattr(context, "button_operator", None)
+    if button is None or button.bl_rna.identifier != "PROJECT_TABS_OT_switch":
+        return
+    if _find(button.filepath) is None:
+        return
+    row = self.layout.row()
+    row.operator_context = "INVOKE_DEFAULT"
+    row.operator(
+        PROJECT_TABS_OT_nickname.bl_idname, text="Nickname Tab…", icon="GREASEPENCIL"
+    ).filepath = button.filepath
+    self.layout.separator()
+
+
 def _tab_button(layout, tab, label, dirty):
     layout.operator(
         PROJECT_TABS_OT_switch.bl_idname,
@@ -309,7 +372,7 @@ class TOPBAR_PT_project_tabs(Panel):
         actions.operator(PROJECT_TABS_OT_new.bl_idname, text="New Project", icon="ADD")
         layout.separator()
 
-        dirty = bpy.data.is_dirty
+        dirty = _recovered or bpy.data.is_dirty
         duplicates = {}
         for tab in _tabs:
             duplicates[tab.label] = duplicates.get(tab.label, 0) + 1
@@ -330,7 +393,7 @@ def _draw_topbar(self, context):
     layout = self.layout
     row = layout.row(align=True)
     row.operator_context = "INVOKE_DEFAULT"
-    row.popover(panel=TOPBAR_PT_project_tabs.bl_idname, text="", icon="DOWNARROW_HLT")
+    row.popover(panel=TOPBAR_PT_project_tabs.bl_idname, text="")
     row.operator(PROJECT_TABS_OT_open.bl_idname, text="", icon="ADD")
 
     # Keep the full list in the popover, even when the header is narrow.
@@ -338,7 +401,7 @@ def _draw_topbar(self, context):
     count = min(len(_tabs), 4 if available_width >= 1450 else 3 if available_width >= 1000 else 2)
     index = _tabs.index(_active)
     start = max(0, min(index - count // 2, len(_tabs) - count))
-    dirty = bpy.data.is_dirty
+    dirty = _recovered or bpy.data.is_dirty
     for tab in _tabs[start:start + count]:
         item = row.row(align=True)
         label = tab.label
@@ -355,6 +418,7 @@ _CLASSES = (
     PROJECT_TABS_OT_open,
     PROJECT_TABS_OT_new,
     PROJECT_TABS_OT_close,
+    PROJECT_TABS_OT_nickname,
     TOPBAR_PT_project_tabs,
 )
 
@@ -365,6 +429,7 @@ def register():
     bpy.app.handlers.load_post.append(_load_post)
     bpy.app.handlers.save_post.append(_save_post)
     bpy.types.TOPBAR_HT_upper_bar.prepend(_draw_topbar)
+    bpy.types.UI_MT_button_context_menu.prepend(_draw_tab_context_menu)
     if hasattr(bpy.data, "filepath"):
         _initialize()
     else:
@@ -373,8 +438,9 @@ def register():
 
 
 def unregister():
-    global _active
+    global _active, _recovered
 
+    bpy.types.UI_MT_button_context_menu.remove(_draw_tab_context_menu)
     bpy.types.TOPBAR_HT_upper_bar.remove(_draw_topbar)
     if bpy.app.timers.is_registered(_initialize):
         bpy.app.timers.unregister(_initialize)
@@ -384,4 +450,5 @@ def unregister():
         bpy.utils.unregister_class(cls)
     _tabs.clear()
     _active = None
+    _recovered = False
     _redraw_topbar()
