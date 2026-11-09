@@ -103,12 +103,61 @@ def test_drafts(root, addon):
         switch(second_tab)
         assert bpy.context.scene.frame_current == 51
 
-        assert tab_op(bpy.ops.project_tabs.new) == {"FINISHED"}
-        untitled = addon._active
-        bpy.context.scene.name = "Unsaved Untitled"
-        switch(second_tab)
-        switch(untitled)
-        assert bpy.data.filepath == "" and bpy.context.scene.name == "Unsaved Untitled"
+        preferences = bpy.context.preferences
+        files = preferences.filepaths
+        old_autoexec = files.use_scripts_auto_execute
+        old_preferences_dirty = preferences.is_dirty
+        try:
+            files.use_scripts_auto_execute = True
+            assert tab_op(bpy.ops.project_tabs.new) == {"FINISHED"}
+            untitled = addon._active
+            bpy.context.scene.name = "Unsaved Untitled"
+            switch(second_tab)
+            assert untitled.draft_script_safe
+            switch(untitled)
+            assert files.use_scripts_auto_execute
+            assert bpy.data.filepath == "" and bpy.context.scene.name == "Unsaved Untitled"
+
+            script = bpy.data.texts.new("draft_probe.py")
+            script.use_module = True
+            script.write("raise AssertionError('Untitled draft unexpectedly executed')")
+            try:
+                switch(second_tab)
+            except RuntimeError as error:
+                assert "explicit trust choice" in str(error), error
+            else:
+                raise AssertionError("Script-bearing Untitled tab suspended under Auto Run")
+            assert addon._active is untitled and bpy.data.filepath == ""
+            assert files.use_scripts_auto_execute
+            bpy.data.texts.remove(script)
+
+            # Save handlers can change the serialized file after the live check.
+            marker = root / "script-ran"
+
+            def insert_script(_filepath):
+                text = bpy.data.texts.new("save_handler_probe.py")
+                text.use_module = True
+                text.write(f"from pathlib import Path; Path({str(marker)!r}).touch()")
+
+            def remove_script(_filepath):
+                bpy.data.texts.remove(bpy.data.texts["save_handler_probe.py"])
+
+            bpy.app.handlers.save_pre.append(insert_script)
+            bpy.app.handlers.save_post.append(remove_script)
+            try:
+                switch(second_tab)
+            except RuntimeError as error:
+                assert "Could not verify the Untitled draft" in str(error), error
+            else:
+                raise AssertionError("Script inserted by save_pre escaped verification")
+            finally:
+                bpy.app.handlers.save_pre.remove(insert_script)
+                bpy.app.handlers.save_post.remove(remove_script)
+            assert addon._active is untitled and bpy.data.filepath == ""
+            assert not marker.exists()
+        finally:
+            files.use_scripts_auto_execute = old_autoexec
+            preferences.is_dirty = old_preferences_dirty
         destination = root / "New Project.blend"
         assert bpy.ops.wm.save_as_mainfile(filepath=str(destination)) == {"FINISHED"}
         assert addon._active is untitled and untitled.path == str(destination)
@@ -126,6 +175,66 @@ def test_drafts(root, addon):
         assert addon._active is untitled and bpy.data.filepath == str(destination)
         assert bpy.context.scene.name == "Unsaved Untitled"
         assert digest(second) == before[1]
+    finally:
+        addon.unregister()
+
+
+def test_save_as_collision(root, addon):
+    first = root / "Collision A.blend"
+    second = root / "Collision B.blend"
+    for path in (first, second):
+        bpy.context.scene.name = path.stem
+        assert bpy.ops.wm.save_as_mainfile(filepath=str(path)) == {"FINISHED"}
+    second_hash = digest(second)
+    assert bpy.ops.wm.open_mainfile(filepath=str(first)) == {"FINISHED"}
+
+    def edit(name):
+        bpy.context.scene.name = name
+        tab_op(bpy.ops.ed.undo_push, message=name)
+
+    addon.register()
+    try:
+        first_tab = addon._active
+        edit("Before same-path Save Copy")
+        assert tab_op(bpy.ops.project_tabs.switch, filepath=str(second)) == {"FINISHED"}
+        second_tab = addon._active
+        switch(first_tab)
+        assert bpy.ops.wm.save_as_mainfile(filepath=str(first), copy=True) == {"FINISHED"}
+        assert addon._active is first_tab and digest(second) == second_hash
+        switch(second_tab)
+        assert bpy.ops.wm.open_mainfile(filepath=str(first)) == {"FINISHED"}
+        assert bpy.context.scene.name == "Before same-path Save Copy"
+
+        edit("Displaced unsaved working revision")
+        switch(second_tab)
+        archive = Path(first_tab.draft_path)
+        archive_hash = digest(archive)
+        edit("Newly saved revision")
+        assert bpy.ops.wm.save_as_mainfile(filepath=str(first), check_existing=False) == {"FINISHED"}
+        assert addon._active is second_tab and second_tab.path == str(first)
+        assert first_tab.recovery_only and first_tab.draft_dirty and first_tab in addon._unsaved_tabs()
+        assert first_tab.draft_path == str(archive) and digest(archive) == archive_hash
+        assert digest(second) == second_hash
+        try:
+            switch(first_tab)
+        except RuntimeError as error:
+            assert archive.name in str(error) and "Save As" in str(error), error
+        else:
+            raise AssertionError("Displaced draft loaded at the conflicting original path")
+        assert addon._active is second_tab and bpy.context.scene.name == "Newly saved revision"
+
+        assert tab_op(bpy.ops.project_tabs.new) == {"FINISHED"}
+        assert tab_op(bpy.ops.project_tabs.switch, filepath=str(first)) == {"FINISHED"}
+        assert addon._active is second_tab and bpy.context.scene.name == "Newly saved revision"
+
+        assert bpy.ops.wm.recover_auto_save(filepath=str(archive), use_scripts=False) == {"FINISHED"}
+        assert bpy.context.scene.name == "Displaced unsaved working revision"
+        alternate = root / "Recovered working revision.blend"
+        assert bpy.ops.wm.save_as_mainfile(filepath=str(alternate)) == {"FINISHED"}
+        for path, name in ((first, "Newly saved revision"), (alternate, "Displaced unsaved working revision")):
+            assert bpy.ops.wm.open_mainfile(filepath=str(path)) == {"FINISHED"}
+            assert bpy.context.scene.name == name
+        assert digest(second) == second_hash
     finally:
         addon.unregister()
 
@@ -150,5 +259,7 @@ if bpy.app.version >= (5, 2, 0):
 
         with patch.object(os, "fstat", new=windows_style_fstat):
             test_drafts(root, addon)
+        test_save_as_collision(root, addon)
     print("PASS replaced draft rejected, concurrent draft edits detected, and split stat/fstat timestamps accepted")
     print("PASS draft round-trip, orphan data, Save, Save Copy, Untitled, and invalid draft")
+    print("PASS same-path Save Copy and explicit Save As collision preserve both working revisions")

@@ -19,8 +19,10 @@ from uuid import uuid4
 
 import bpy
 from bpy.app.handlers import persistent
-from bpy.props import BoolProperty, EnumProperty, IntProperty, StringProperty
-from bpy.types import Operator, Panel
+from bpy.props import BoolProperty, CollectionProperty, EnumProperty, IntProperty, StringProperty
+from bpy.types import Operator, Panel, PropertyGroup
+
+from ._untitled import contains_script_sources
 
 
 @dataclass(eq=False)
@@ -33,6 +35,8 @@ class Project:
     draft_stamp: tuple[int, ...] | None = None
     draft_dirty: bool = False
     draft_orphans: frozenset[tuple[str, str]] = frozenset()
+    draft_script_safe: bool = False
+    recovery_only: bool = False
     tab_id: str = field(default_factory=lambda: uuid4().hex)
 
     @property
@@ -41,7 +45,8 @@ class Project:
 
     @property
     def label(self):
-        return self.nickname or self.file_label
+        label = self.nickname or self.file_label
+        return f"Recovery · {label}" if self.recovery_only else label
 
 
 _tabs = []
@@ -75,7 +80,7 @@ def _find(path, tab_id=""):
         return next((tab for tab in _tabs if tab.tab_id == tab_id), None)
     if _active is not None and _active.path == path:
         return _active
-    return next((tab for tab in _tabs if tab.path == path), None)
+    return next((tab for tab in _tabs if tab.path == path and not tab.recovery_only), None)
 
 
 @contextmanager
@@ -142,13 +147,6 @@ def _check_original(tab):
 
 
 def _check_untitled(*, active=False):
-    command = sys.argv[1:]
-    if "--" in command:
-        command = command[:command.index("--")]
-    if bpy.context.preferences.filepaths.use_scripts_auto_execute or any(
-        arg in {"-y", "--enable-autoexec"} for arg in command
-    ):
-        raise OSError("Turn off Blender's automatic script execution before suspending or restoring an Untitled tab.")
     if bpy.context.preferences.app_template:
         raise OSError("Untitled drafts require Blender's default application template. Save the project first.")
     if active:
@@ -156,6 +154,33 @@ def _check_untitled(*, active=False):
         external_paths = bpy.utils.blend_paths(absolute=False, packed=False, local=True)
         if any(path.startswith("//") for path in chain(library_paths, external_paths)):
             raise OSError("Save this Untitled project first to anchor its relative external file paths.")
+
+
+def _untitled_autoexec_enabled():
+    override = bpy.app.autoexec_override
+    return bpy.context.preferences.filepaths.use_scripts_auto_execute if override is None else override
+
+
+def _verify_untitled_scripts(path, stamp):
+    # read_homefile preserves the blank save target but cannot take
+    # use_scripts=False. Inspect the actual file in a separate Blender so
+    # even save-time changes made by other add-ons are included in the check.
+    checker = os.path.join(os.path.dirname(__file__), "_untitled.py")
+    try:
+        result = subprocess.run(
+            [bpy.app.binary_path, "--background", "--factory-startup", "--disable-autoexec",
+             "-t", "1", "--python-exit-code", "37", "--python", checker, "--", path],
+            stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=30, check=False,
+            creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
+        )
+        if result.returncode == 0 and stamp is not None and _file_stamp(path, follow_symlinks=False) == stamp:
+            return
+    except (OSError, subprocess.TimeoutExpired):
+        pass
+    raise OSError(
+        "Could not verify the Untitled draft for Auto Run. Save As before switching, or use "
+        "Open Draft Folder and open the working copy with Trusted Source off."
+    )
 
 
 def _native_autosave_path():
@@ -302,6 +327,10 @@ def _snapshot_active(*, dirty=None):
     _check_original(tab)
     if not tab.path:
         _check_untitled(active=True)
+    data_blocks = bpy.data.user_map()
+    verify_scripts = not tab.path and _untitled_autoexec_enabled()
+    if verify_scripts and contains_script_sources(data_blocks):
+        raise OSError("Save this Untitled project first. Its scripts, drivers, or linked data require an explicit trust choice.")
     if not _draft_directory:
         root = _draft_root()
         _draft_directory = tempfile.mkdtemp(prefix="session-", dir=root)
@@ -312,7 +341,7 @@ def _snapshot_active(*, dirty=None):
     try:
         # A normal .blend write drops zero-user IDs. Retain local orphaned
         # datablocks in the draft and remove just the temporary flags on load.
-        for data in bpy.data.user_map():
+        for data in data_blocks:
             if (data.users == 0 and data.library is None and data.is_editable
                     and not data.is_embedded_data and not data.is_runtime_data):
                 data.use_fake_user = True
@@ -327,10 +356,13 @@ def _snapshot_active(*, dirty=None):
             data.use_fake_user = False
 
     _check_original(tab)
+    if verify_scripts:
+        _verify_untitled_scripts(draft, signature)
     _clear_draft(tab)
     tab.draft_path, tab.draft_stamp = draft, signature
     tab.draft_dirty = _project_has_edits() if dirty is None else dirty
     tab.draft_orphans = retained
+    tab.draft_script_safe = verify_scripts
 
 
 def _write_native_autosave(tab, prefix):
@@ -382,9 +414,19 @@ def _clear_draft(tab, *, preserve=False):
     tab.draft_stamp = None
     tab.draft_dirty = False
     tab.draft_orphans = frozenset()
+    tab.draft_script_safe = False
+
+
+def _recovery_instructions(tab):
+    folder, filename = os.path.split(tab.draft_path)
+    archive = os.path.join(os.path.basename(folder), filename)
+    return (f"Another tab replaced this project's file with Save As. Use Open Draft Folder to find "
+            f"{archive}. Recover the draft, then use Save As to write it to a new path.")
 
 
 def _check_draft(tab):
+    if tab.recovery_only:
+        raise OSError(_recovery_instructions(tab))
     try:
         _check_original(tab)
     except OSError as error:
@@ -412,6 +454,8 @@ def _restore_draft(tab):
             raise OSError("The recovery path is too long for Blender.")
         _copy_draft_bytes(tab.draft_path, draft, tab.draft_stamp)
         _check_original(tab)
+        if not tab.path and _untitled_autoexec_enabled() and not tab.draft_script_safe:
+            _verify_untitled_scripts(draft, _file_stamp(draft, follow_symlinks=False))
         try:
             files.use_load_ui = True
             preferences.is_dirty = old_preferences_dirty
@@ -435,6 +479,9 @@ def _restore_draft(tab):
 
 
 def _redraw_topbar():
+    manager = bpy.context.window_manager
+    if manager is not None and hasattr(manager, "project_tabs_drag_grips"):
+        _sync_tab_drag_grips(manager)
     area = getattr(bpy.context, "area", None)
     if area and area.type == "TOPBAR":
         area.tag_redraw()
@@ -579,12 +626,15 @@ def _save_post(filepath):
 
     tab = _find(path)
     if tab is not None and tab is not _active:
-        # Save As can intentionally replace the file of an inactive tab.
-        # Its unsaved working state still belongs to that other project.
-        _clear_draft(tab, preserve=True)
-        tab.nickname = _active.nickname or tab.nickname
-        _tabs.remove(_active)
-        _active = tab
+        if tab.draft_dirty:
+            # The native Save As has already replaced the original. Keep
+            # the displaced draft visible without reusing its save target.
+            tab.recovery_only = True
+        else:
+            _clear_draft(tab, preserve=True)
+            tab.nickname = _active.nickname or tab.nickname
+            _tabs.remove(_active)
+            _active = tab
     _active.path = path
     _active.file_stamp = _file_stamp(path)
     _tab_page = _tabs.index(_active) // _TABS_PER_PAGE
@@ -812,6 +862,8 @@ class PROJECT_TABS_OT_switch(_ProjectTransition, Operator):
     def description(cls, _context, properties):
         tab = _find(properties.filepath, properties.tab_id)
         path = properties.filepath or "Untitled project"
+        if tab is not None and tab.recovery_only:
+            return f"{path}\n{_recovery_instructions(tab)}"
         if tab is not None and (tab.draft_dirty or (tab is _active and _project_has_edits())):
             return f"{path}\nUnsaved changes. Use Save to write them to your project."
         return path
@@ -903,6 +955,16 @@ class PROJECT_TABS_OT_close(_DiscardConfirmation, Operator):
         tab = _find(_project_path(self.filepath), self.tab_id)
         if tab is not None and tab is _active:
             dirty = _project_has_edits() or _images_have_edits() or _catalogs_need_attention(context)
+            if dirty and bpy.app.version >= (5, 2, 0):
+                try:
+                    _check_quit_context(context)
+                except RuntimeError as error:
+                    self.report({"WARNING"}, str(error))
+                    return {"CANCELLED"}
+                return self._confirm_discard(
+                    context, "Close Tab and Keep Draft?", "Keep Draft and Close",
+                    ("Its unsaved working copy stays in the draft folder.",),
+                )
             return self._confirm_discard(
                 context,
                 "Close Project Without Saving?" if dirty else "Close Project Tab?",
@@ -929,11 +991,16 @@ class PROJECT_TABS_OT_close(_DiscardConfirmation, Operator):
             _tabs.remove(tab)
             _redraw_topbar()
             return {"FINISHED"}
-        if not self.discard_confirmed and (
-            _project_has_edits() or _images_have_edits() or _catalogs_need_attention(context)
-        ):
-            self.report({"WARNING"}, "Save the current project before closing its tab.")
-            return {"CANCELLED"}
+        if _project_has_edits() or _images_have_edits() or _catalogs_need_attention(context):
+            if not self.discard_confirmed:
+                self.report({"WARNING"}, "Confirm closing the unsaved tab or save the current project first.")
+                return {"CANCELLED"}
+            if bpy.app.version >= (5, 2, 0):
+                try:
+                    _quit_checkpoint(context)
+                except (OSError, RuntimeError) as error:
+                    self.report({"ERROR"}, str(error))
+                    return {"CANCELLED"}
 
         index = _tabs.index(tab)
         neighbors = _tabs[index + 1:] + list(reversed(_tabs[:index]))
@@ -1090,7 +1157,9 @@ def _quit_source():
 
 def _unsaved_tabs():
     pending = [tab for tab in _tabs if tab is not _active and tab.draft_dirty]
-    if _active is not None and (_project_has_edits() or (pending and (_images_have_edits() or _catalog_pending))):
+    if _active is not None and (
+        _project_has_edits() or _images_have_edits() or _catalog_pending
+    ):
         pending.insert(0, _active)
     return pending
 
@@ -1102,17 +1171,28 @@ def _check_quit_source(review):
 
 def _check_quit_context(context):
     if context.mode != "OBJECT":
-        raise RuntimeError("Return to Object Mode before reviewing unsaved tabs.")
+        raise RuntimeError("Return to Object Mode before checkpointing the current tab.")
     if _images_have_edits():
-        raise RuntimeError("Save or pack edited images before reviewing unsaved tabs.")
+        raise RuntimeError("Save or pack edited images first.")
     if _catalogs_need_attention(context):
-        raise RuntimeError("Check or save asset catalogs in the Local Asset Browser before quitting.")
+        raise RuntimeError("Check or save asset catalogs in the Local Asset Browser first.")
 
 
 def _quit_checkpoint(context):
     _check_quit_context(context)
     _stop_preload_before_save(None)
     _snapshot_active(dirty=_project_has_edits() or _active.draft_dirty)
+
+
+def _begin_quit_review(pending):
+    global _quit_review
+    _quit_review = _QuitReview(pending, len(pending), _quit_source())
+    try:
+        if "RUNNING_MODAL" not in bpy.ops.project_tabs.quit_step("INVOKE_DEFAULT"):
+            raise RuntimeError("Blender could not display the quit review.")
+    except RuntimeError:
+        _quit_review = None
+        raise
 
 
 def _schedule_quit_review():
@@ -1201,21 +1281,19 @@ class PROJECT_TABS_OT_quit(Operator):
         return _can_change(context)
 
     def execute(self, context):
-        global _quit_review
         if _quit_review is not None:
             self.report({"WARNING"}, "Finish or cancel the current quit review first.")
             return {"CANCELLED"}
         if bpy.app.version < (5, 2, 0) or _active is None:
             return bpy.ops.wm.quit_blender("INVOKE_DEFAULT")
-        pending = _unsaved_tabs()
-        if not pending:
-            return bpy.ops.wm.quit_blender("INVOKE_DEFAULT")
-        _quit_review = _QuitReview(pending, len(pending), _quit_source())
         try:
-            if "RUNNING_MODAL" not in bpy.ops.project_tabs.quit_step("INVOKE_DEFAULT"):
-                raise RuntimeError("Blender could not display the quit review.")
-        except RuntimeError as error:
-            _quit_review = None
+            if _images_have_edits() or _catalogs_need_attention(context):
+                _check_quit_context(context)
+            pending = _unsaved_tabs()
+            if not pending:
+                return bpy.ops.wm.quit_blender("INVOKE_DEFAULT")
+            _begin_quit_review(pending)
+        except (OSError, RuntimeError, ValueError) as error:
             self.report({"ERROR"}, str(error))
             return {"CANCELLED"}
         return {"FINISHED"}
@@ -1347,10 +1425,11 @@ class PROJECT_TABS_OT_quit_save_as(Operator):
 def _checkpoint_on_native_exit(is_user_exit):
     # Native window and OS quit requests bypass Python operators. The exit
     # callback cannot delay shutdown, but it can keep a fresh private copy.
-    if not is_user_exit or _reviewed_exit or _active is None or not _project_has_edits():
+    if not is_user_exit:
         return
     try:
-        _quit_checkpoint(bpy.context)
+        if not _reviewed_exit and _active is not None and _project_has_edits():
+            _quit_checkpoint(bpy.context)
     except (OSError, RuntimeError) as error:
         print(f"Project Tabs could not checkpoint the active tab before native exit: {error}")
 
@@ -1419,28 +1498,82 @@ def _draw_tab_context_menu(self, context):
         return
     row = self.layout.row()
     row.operator_context = "INVOKE_DEFAULT"
+    if tab is not _active:
+        row.operator(PROJECT_TABS_OT_close.bl_idname, text="Close Tab", icon="X").tab_id = tab.tab_id
+        row = self.layout.row()
+        row.operator_context = "INVOKE_DEFAULT"
     row.operator(
         PROJECT_TABS_OT_nickname.bl_idname, text="Nickname Tab…", icon="GREASEPENCIL"
     ).tab_id = tab.tab_id
-    if tab.path:
+    if tab.path and not tab.recovery_only:
         row = self.layout.row()
         row.operator(PROJECT_TABS_OT_preload.bl_idname, icon="IMPORT").filepath = tab.path
     self.layout.separator()
 
 
-def _tab_button(layout, tab, label, dirty):
+def _visible_tab_dirty(tab, active_dirty):
+    return tab.draft_dirty or (tab is _active and active_dirty)
+
+
+def _tab_button(layout, context, tab, label, active_dirty):
+    dirty = _visible_tab_dirty(tab, active_dirty)
     button = layout.operator(
         PROJECT_TABS_OT_switch.bl_idname,
-        text=f"{label} *" if dirty or tab.draft_dirty else label,
+        text=f"{label} *" if dirty else label,
         depress=tab is _active,
         translate=False,
     )
     button.filepath = tab.path
     button.tab_id = tab.tab_id
+    if len(_tabs) > 1:
+        grip = context.window_manager.project_tabs_drag_grips.get(tab.tab_id)
+        if grip is not None:
+            position = layout.row(align=True)
+            position.ui_units_x = 1.6 if len(_tabs) < 100 else 2.4
+            position.prop(grip, "position", text="")
 
 
 def _close_button(layout, tab):
     layout.operator(PROJECT_TABS_OT_close.bl_idname, text="", icon="X").tab_id = tab.tab_id
+
+
+def _sync_tab_drag_grips(manager):
+    # Keep a stable RNA property for each tab across UI redraws. The grip
+    # stores its tab ID only. Position always comes from the current order.
+    grips = manager.project_tabs_drag_grips
+    current = {tab.tab_id for tab in _tabs}
+    for index in range(len(grips) - 1, -1, -1):
+        if grips[index].name not in current:
+            grips.remove(index)
+    for tab_id in current.difference(grip.name for grip in grips):
+        grips.add().name = tab_id
+
+
+def _get_tab_position(grip):
+    return next((index for index, tab in enumerate(_tabs, 1) if tab.tab_id == grip.name), 1)
+
+
+def _set_tab_position(grip, position):
+    tab = _find("", grip.name)
+    if tab is None or _quit_review is not None or not _can_change(bpy.context):
+        return
+    source = _tabs.index(tab)
+    target = min(position, len(_tabs)) - 1
+    if source != target:
+        _tabs.insert(target, _tabs.pop(source))
+        _redraw_topbar()
+
+
+class PROJECT_TABS_PG_drag_grip(PropertyGroup):
+    position: IntProperty(
+        name="Tab Position",
+        description="Hold and drag left or right to rearrange this tab, or type its new position",
+        min=1,
+        soft_max=1024,
+        get=_get_tab_position,
+        set=_set_tab_position,
+        options={"SKIP_SAVE"},
+    )
 
 
 def _page_count():
@@ -1489,24 +1622,24 @@ class TOPBAR_PT_project_tabs(Panel):
 
     def draw(self, context):
         layout = self.layout
+        dirty = _project_has_edits()
         layout.operator_context = "INVOKE_DEFAULT"
         actions = layout.row(align=True)
         actions.operator(PROJECT_TABS_OT_open.bl_idname, text="Open Project", icon="FILE_FOLDER")
         actions.operator(PROJECT_TABS_OT_new.bl_idname, text="New Project", icon="ADD")
         layout.operator(PROJECT_TABS_OT_draft_folder.bl_idname, icon="RECOVER_LAST")
         if bpy.app.version >= (5, 2, 0):
-            unsaved = sum(tab is not _active and tab.draft_dirty for tab in _tabs) + int(_project_has_edits())
+            unsaved = sum(_visible_tab_dirty(tab, dirty) for tab in _tabs)
             if unsaved > 1:
                 layout.label(text=f"{unsaved} unsaved project tabs", icon="INFO", translate=False)
             layout.operator(PROJECT_TABS_OT_quit.bl_idname, icon="QUIT")
         layout.separator()
 
-        dirty = _project_has_edits()
         column = layout.column(align=True)
         start = (_get_tab_page(context.window_manager) - 1) * _TABS_PER_PAGE
         for tab, label in islice(_tab_labels(_tabs), start, start + _TABS_PER_PAGE):
             row = column.row(align=True)
-            _tab_button(row, tab, label, tab is _active and dirty)
+            _tab_button(row, context, tab, label, dirty)
             _close_button(row, tab)
         if _page_count() > 1:
             pages = layout.row(align=True)
@@ -1538,13 +1671,14 @@ def _draw_topbar(self, context):
     labels = list(_tab_labels(_tabs, limit=17))
     for tab, label in labels[start:start + count]:
         item = row.row(align=True)
-        _tab_button(item, tab, label, tab is _active and dirty)
+        _tab_button(item, context, tab, label, dirty)
         if tab is _active:
             _close_button(item, tab)
     layout.separator()
 
 
 _CLASSES = (
+    PROJECT_TABS_PG_drag_grip,
     PROJECT_TABS_OT_switch,
     PROJECT_TABS_OT_open,
     PROJECT_TABS_OT_new,
@@ -1564,6 +1698,9 @@ def register():
         bpy.utils.register_class(cls)
     bpy.types.WindowManager.project_tabs_page = IntProperty(
         min=1, get=_get_tab_page, set=_set_tab_page, options={"SKIP_SAVE"}
+    )
+    bpy.types.WindowManager.project_tabs_drag_grips = CollectionProperty(
+        type=PROJECT_TABS_PG_drag_grip, options={"SKIP_SAVE"}
     )
     bpy.app.handlers.load_pre.append(_stop_preload)
     bpy.app.handlers.save_pre.append(_stop_preload_before_save)
@@ -1605,6 +1742,7 @@ def unregister():
     bpy.app.handlers.undo_post.remove(_mark_history_changed)
     bpy.app.handlers.redo_post.remove(_mark_history_changed)
     del bpy.types.WindowManager.project_tabs_page
+    del bpy.types.WindowManager.project_tabs_drag_grips
     for cls in reversed(_CLASSES):
         bpy.utils.unregister_class(cls)
     _tabs.clear()
