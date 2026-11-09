@@ -1,0 +1,18 @@
+schema_version = "1.0.0"
+
+id = "project_tabs"
+version = "1.0.1"
+name = "Project Tabs"
+tagline = "Open and switch between Blender projects from the top bar"
+maintainer = "Project Tabs contributors"
+type = "add-on"
+
+tags = ["User Interface"]
+blender_version_min = "4.2.0"
+license = ["SPDX:GPL-3.0-or-later"]
+
+[permissions]
+files = "Open the Blender project files you select"
+
+[build]
+paths_exclude_pattern = ["/.git/", "/.gitignore", "/tests/", "__pycache__/"]

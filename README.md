@@ -1,2 +1,53 @@
-# blender-project-tabs
-Project Tabs extension for opening and switching between .blend projects in Blender.
+# Project Tabs for Blender
+
+Open independent `.blend` files as tabs in Blender's top bar.
+
+## Install
+
+In Blender 4.2 or newer, open **Edit → Preferences → Add-ons**. In the
+top-right menu, select **Install from Disk** and choose the extension ZIP
+without unpacking it. Enable **Project Tabs** if Blender leaves it disabled.
+
+## Use
+
+- Click **+** in the top bar to choose a `.blend` file.
+- Click a project tab to switch to it. Hover for the full file path.
+- Open the dropdown next to **+** to see all tabs or start a new project.
+- Click **×** on a tab to close it. You can close inactive tabs from the dropdown.
+- **File → Open** also adds the opened project to the strip. **Save As**
+  updates the active tab to the new path.
+
+Tabs are kept for the current Blender session. Blender loads one project at
+a time, so a switch reloads the selected file and its saved workspaces. Undo
+history and running jobs reset on a project load. Blender's usual save prompt
+lets you save, discard, or cancel when switching away from unsaved work. If
+you disabled Blender's save prompt, the add-on still asks before discarding
+project edits. To keep edits when closing a tab, save the project before
+clicking **×**. Save an Untitled project to keep it in the strip when you
+switch away. If the switch prompt opens Save As for an Untitled project,
+click the destination tab again after saving.
+
+Automatic Python script execution is disabled when the add-on loads a file
+from a tab. If a trusted project requires auto-run scripts or scripted drivers,
+open it through Blender's native File → Open and use Blender's trust controls.
+
+## Save behavior
+
+Project Tabs opens the selected file at its original pathname. Blender's
+normal **Save** and **Save As** commands write to the active project. **Save
+Copy** leaves the active save destination unchanged. The add-on tracks each
+project by its path, including projects that have the same filename in
+different folders, and rejects paths too long for Blender's file loader.
+
+## Validation
+
+Installed and tested on Linux in Blender 5.0.0, 5.0.1, 5.1.2, and 5.2.3 LTS.
+Tests compared file hashes and reopened saved projects to verify that edits
+landed in the intended files. They also covered failed saves, canceled
+switches, Save As, and Save Copy.
+
+To run the path regression tests in disposable project folders on Linux:
+
+```sh
+blender --background --factory-startup --python-exit-code 1 --python tests/path_safety.py
+```
