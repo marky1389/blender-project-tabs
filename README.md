@@ -14,6 +14,8 @@ without unpacking it. Enable **Project Tabs** if Blender leaves it disabled.
 - Click a project tab to switch to it. Hover for the full file path.
 - Right-click a tab and choose **Nickname Tab…** to give it a display name
   for the current session. Clear the field to restore the filename.
+- Right-click a saved tab and choose **Preload Tab Files** before switching.
+  The Project Tabs dropdown shows progress, completion, and a cancel button.
 - Duplicate display names receive numbers. Hover over any tab to check its
   full file path.
 - Open the dropdown next to **+** to see all tabs or start a new project.
@@ -41,6 +43,20 @@ click the destination tab again after saving.
 Automatic Python script execution is disabled when the add-on loads a file
 from a tab. If a trusted project requires auto-run scripts or scripted drivers,
 open it through Blender's native File → Open and use Blender's trust controls.
+
+## Preloading a tab
+
+Preload reads up to 512 MiB into the operating system's file cache, starting
+with the selected `.blend` and then its known linked libraries and ordinary
+external image textures. The add-on records those dependency paths while a
+tab is active. Packed assets are already in the project or library files.
+The read runs in a separate process and stops when you switch or save.
+Preloading creates no project copies and leaves Blender in charge of its
+shader and GPU caches.
+
+This can help when files have fallen out of the operating system's cache.
+Blender still deserializes the project, evaluates the scene, and prepares
+the viewport. Those stages can dominate large or shader-heavy scenes.
 
 ## Save behavior
 

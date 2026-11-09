@@ -2,8 +2,11 @@
 """A session tab strip for independent Blender project files."""
 
 import os
+import subprocess
+import sys
 from collections import Counter
 from dataclasses import dataclass
+from itertools import chain, islice
 
 import bpy
 from bpy.app.handlers import persistent
@@ -15,6 +18,7 @@ from bpy.types import Operator, Panel
 class Project:
     path: str
     nickname: str = ""
+    preload_assets: tuple[str, ...] = ()
 
     @property
     def file_label(self):
@@ -28,6 +32,9 @@ class Project:
 _tabs = []
 _active = None
 _recovered = False
+_preload_process = None
+_preload_label = ""
+_preload_status = ""
 
 
 def _project_path(path):
@@ -46,6 +53,79 @@ def _redraw_topbar():
         area.tag_redraw()
 
 
+def _remember_preload_assets():
+    tab = _active
+    if tab is None or not tab.path or _recovered:
+        return
+
+    # Blender stores library paths relative to the current project, including
+    # indirect libraries. Image paths are relative to their owning library.
+    libraries = (
+        bpy.path.abspath(library.filepath)
+        for library in islice(bpy.data.libraries, 128)
+        if library.filepath and library.packed_file is None
+    )
+    textures = (
+        bpy.path.abspath(image.filepath, library=image.library)
+        for image in islice(bpy.data.images, 256)
+        if image.source == "FILE" and image.filepath and image.packed_file is None
+    )
+    paths = {}
+    for path in chain(libraries, textures):
+        if not os.path.isabs(path) or len(os.fsencode(path)) > 1024:
+            continue
+        path = _project_path(path)
+        if path != tab.path:
+            paths[path] = None
+        if len(paths) == 24:
+            break
+    tab.preload_assets = tuple(paths)
+
+
+def _schedule_preload_assets():
+    if not bpy.app.background and not bpy.app.timers.is_registered(_remember_preload_assets):
+        bpy.app.timers.register(_remember_preload_assets, first_interval=0.25)
+
+
+def _poll_preload():
+    global _preload_process, _preload_status
+    if _preload_process is None:
+        return None
+    result = _preload_process.poll()
+    if result is None:
+        return 0.25
+    _preload_process = None
+    if _preload_label:
+        action = "Preloaded" if result == 0 else "Could not preload"
+        _preload_status = f"{action} {_preload_label}"
+        _redraw_topbar()
+    return None
+
+
+@persistent
+def _stop_preload(_filepath=None):
+    global _preload_label, _preload_status
+    _preload_label = ""
+    _preload_status = ""
+    if _preload_process is not None and _preload_process.poll() is None:
+        try:
+            _preload_process.terminate()
+        except OSError:
+            pass
+
+
+@persistent
+def _stop_preload_before_save(_filepath):
+    _stop_preload()
+    if sys.platform == "win32" and _preload_process is not None:
+        # Give Windows a chance to release file handles before Blender
+        # replaces its save destination. Switches never wait on the reader.
+        try:
+            _preload_process.wait(timeout=0.25)
+        except (OSError, subprocess.TimeoutExpired):
+            pass
+
+
 @persistent
 def _load_post(filepath):
     global _active, _recovered
@@ -61,6 +141,7 @@ def _load_post(filepath):
         tab = Project(path)
         _tabs.append(tab)
     _active = tab
+    _schedule_preload_assets()
     _redraw_topbar()
 
 
@@ -72,6 +153,7 @@ def _save_post(filepath):
     path = _project_path(bpy.data.filepath)
     if path and _project_path(filepath) == path:
         _recovered = False
+        _schedule_preload_assets()
     if _active is None or not path or path == _active.path:
         return
 
@@ -374,6 +456,62 @@ class PROJECT_TABS_OT_nickname(Operator):
         return {"FINISHED"}
 
 
+class PROJECT_TABS_OT_preload(Operator):
+    bl_idname = "project_tabs.preload"
+    bl_label = "Preload Tab Files"
+    bl_description = "Read ahead up to 512 MiB of the project, linked libraries, and textures"
+    bl_options = {"INTERNAL"}
+
+    filepath: StringProperty(subtype="FILE_PATH", options={"HIDDEN", "SKIP_SAVE"})
+    cancel: BoolProperty(options={"HIDDEN", "SKIP_SAVE"})
+
+    @classmethod
+    def poll(cls, context):
+        return _can_change(context)
+
+    def execute(self, _context):
+        global _preload_process, _preload_label, _preload_status
+        if self.cancel:
+            _stop_preload()
+            return {"FINISHED"}
+        tab = _find(_project_path(self.filepath))
+        if tab is None or not tab.path or not _validate_path(self, tab.path):
+            return {"CANCELLED"}
+
+        _poll_preload()
+        if _preload_process is not None:
+            self.report({"INFO"}, "A tab preload is already running.")
+            return {"CANCELLED"}
+
+        python = sys.executable
+        if not python or not os.path.basename(python).lower().startswith("python"):
+            self.report({"WARNING"}, "Blender's standalone Python executable is unavailable.")
+            return {"CANCELLED"}
+
+        if tab is _active:
+            _remember_preload_assets()
+        worker = os.path.join(os.path.dirname(__file__), "_preload.py")
+        flags = getattr(subprocess, "CREATE_NO_WINDOW", 0)
+        flags |= getattr(subprocess, "BELOW_NORMAL_PRIORITY_CLASS", 0)
+        try:
+            _preload_process = subprocess.Popen(
+                [python, "-I", "-B", worker, tab.path, *tab.preload_assets],
+                stdin=subprocess.DEVNULL,
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL,
+                creationflags=flags,
+            )
+        except OSError as error:
+            self.report({"WARNING"}, f"Could not start file read-ahead: {error}")
+            return {"CANCELLED"}
+        _preload_label = tab.label
+        _preload_status = f"Preloading {_preload_label}…"
+        if not bpy.app.timers.is_registered(_poll_preload):
+            bpy.app.timers.register(_poll_preload, first_interval=0.25, persistent=True)
+        self.report({"INFO"}, _preload_status)
+        return {"FINISHED"}
+
+
 def _draw_tab_context_menu(self, context):
     button = getattr(context, "button_operator", None)
     if button is None or button.bl_rna.identifier != "PROJECT_TABS_OT_switch":
@@ -385,6 +523,9 @@ def _draw_tab_context_menu(self, context):
     row.operator(
         PROJECT_TABS_OT_nickname.bl_idname, text="Nickname Tab…", icon="GREASEPENCIL"
     ).filepath = button.filepath
+    if button.filepath:
+        row = self.layout.row()
+        row.operator(PROJECT_TABS_OT_preload.bl_idname, icon="IMPORT").filepath = button.filepath
     self.layout.separator()
 
 
@@ -447,6 +588,11 @@ class TOPBAR_PT_project_tabs(Panel):
             row = column.row(align=True)
             _tab_button(row, tab, label, tab is _active and dirty)
             _close_button(row, tab)
+        if _preload_status:
+            status = layout.row(align=True)
+            status.label(text=_preload_status, translate=False)
+            if _preload_process is not None:
+                status.operator(PROJECT_TABS_OT_preload.bl_idname, text="", icon="X").cancel = True
 
 
 def _draw_topbar(self, context):
@@ -480,6 +626,7 @@ _CLASSES = (
     PROJECT_TABS_OT_new,
     PROJECT_TABS_OT_close,
     PROJECT_TABS_OT_nickname,
+    PROJECT_TABS_OT_preload,
     TOPBAR_PT_project_tabs,
 )
 
@@ -487,6 +634,8 @@ _CLASSES = (
 def register():
     for cls in _CLASSES:
         bpy.utils.register_class(cls)
+    bpy.app.handlers.load_pre.append(_stop_preload)
+    bpy.app.handlers.save_pre.append(_stop_preload_before_save)
     bpy.app.handlers.load_post.append(_load_post)
     bpy.app.handlers.save_post.append(_save_post)
     bpy.types.TOPBAR_HT_upper_bar.prepend(_draw_topbar)
@@ -505,6 +654,11 @@ def unregister():
     bpy.types.TOPBAR_HT_upper_bar.remove(_draw_topbar)
     if bpy.app.timers.is_registered(_initialize):
         bpy.app.timers.unregister(_initialize)
+    if bpy.app.timers.is_registered(_remember_preload_assets):
+        bpy.app.timers.unregister(_remember_preload_assets)
+    _stop_preload()
+    bpy.app.handlers.save_pre.remove(_stop_preload_before_save)
+    bpy.app.handlers.load_pre.remove(_stop_preload)
     bpy.app.handlers.save_post.remove(_save_post)
     bpy.app.handlers.load_post.remove(_load_post)
     for cls in reversed(_CLASSES):
