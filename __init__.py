@@ -2,6 +2,7 @@
 """A session tab strip for independent Blender project files."""
 
 import os
+from collections import Counter
 from dataclasses import dataclass
 
 import bpy
@@ -104,6 +105,40 @@ def _load(path, mode):
     return bpy.ops.wm.read_homefile(mode)
 
 
+def _load_with_save_prompt(context, path):
+    preferences = context.preferences
+    view = preferences.view
+    if view.use_save_prompt:
+        return _load(path, "INVOKE_DEFAULT")
+
+    # Blender's native prompt can detect pending asset catalogs that are
+    # absent from bpy.data.is_dirty. It only checks this preference on invoke.
+    was_dirty = preferences.is_dirty
+    restored = False
+
+    def restore(_filepath=None):
+        nonlocal restored
+        if restored:
+            return
+        dirty = preferences.is_dirty
+        view.use_save_prompt = False
+        preferences.is_dirty = dirty
+        restored = True
+
+    # Restore before other load handlers run on an immediate load. A prompt
+    # returns before file loading starts, so finally handles that case.
+    load_pre = bpy.app.handlers.load_pre
+    load_pre.insert(0, restore)
+    try:
+        view.use_save_prompt = True
+        preferences.is_dirty = was_dirty
+        return _load(path, "INVOKE_DEFAULT")
+    finally:
+        if restore in load_pre:
+            load_pre.remove(restore)
+        restore()
+
+
 def _validate_path(operator, path):
     max_length = bpy.ops.wm.open_mainfile.get_rna_type().properties["filepath"].length_max
     if max_length and len(os.fsencode(path)) >= max_length:
@@ -126,9 +161,9 @@ class _ProjectTransition:
         use_save_prompt = context.preferences.view.use_save_prompt
         if event is not None:
             self.discard_confirmed = False
-        if self.discard_confirmed:
-            mode = "EXEC_DEFAULT"
-        elif _recovered or (not use_save_prompt and _has_edits()):
+        if not self.discard_confirmed and (
+            _recovered or (not use_save_prompt and _has_edits())
+        ):
             if event is None:
                 self.report({"WARNING"}, "Save the current project before switching tabs.")
                 return {"CANCELLED"}
@@ -144,11 +179,11 @@ class _ProjectTransition:
                 confirm_text="Discard and Continue",
                 icon="WARNING",
             )
-        else:
-            mode = "INVOKE_DEFAULT" if use_save_prompt else "EXEC_DEFAULT"
-
         try:
-            result = _load(path, mode)
+            if self.discard_confirmed:
+                result = _load(path, "EXEC_DEFAULT")
+            else:
+                result = _load_with_save_prompt(context, path)
         except RuntimeError as error:
             self.report({"ERROR"}, str(error))
             return {"CANCELLED"}
@@ -256,7 +291,7 @@ class PROJECT_TABS_OT_close(Operator):
             return context.window_manager.invoke_confirm(
                 self, event,
                 title="Close Project Without Saving?" if dirty else "Close Project Tab?",
-                message="Save any pending changes before closing this project.",
+                message="Save project, image, and asset catalog changes before closing.",
                 confirm_text="Discard and Close" if dirty else "Close Tab",
                 icon="WARNING" if dirty else "QUESTION",
             )
@@ -276,16 +311,27 @@ class PROJECT_TABS_OT_close(Operator):
 
         index = _tabs.index(tab)
         neighbors = _tabs[index + 1:] + list(reversed(_tabs[:index]))
-        path = next((neighbor.path for neighbor in neighbors if os.path.isfile(neighbor.path)), "")
-        try:
-            result = _load(path, "EXEC_DEFAULT")
-        except RuntimeError as error:
-            self.report({"ERROR"}, str(error))
+        skipped = 0
+        for neighbor in [*neighbors, None]:
+            path = neighbor.path if neighbor is not None else ""
+            if path and not os.path.isfile(path):
+                skipped += 1
+                continue
+            try:
+                if "FINISHED" in _load(path, "EXEC_DEFAULT"):
+                    break
+            except RuntimeError as error:
+                if not path:
+                    self.report({"ERROR"}, str(error))
+                    return {"CANCELLED"}
+            skipped += 1
+        else:
             return {"CANCELLED"}
-        if "FINISHED" not in result:
-            return {"CANCELLED"}
+
         if tab in _tabs and tab is not _active:
             _tabs.remove(tab)
+        if skipped:
+            self.report({"WARNING"}, "Skipped unavailable project tabs while closing.")
         _redraw_topbar()
         return {"FINISHED"}
 
@@ -356,6 +402,29 @@ def _close_button(layout, tab):
     layout.operator(PROJECT_TABS_OT_close.bl_idname, text="", icon="X").filepath = tab.path
 
 
+def _tab_labels(tabs, limit=None):
+    def shorten(text, width):
+        return text[:width - 1] + "…" if width is not None and len(text) > width else text
+
+    names = [shorten(tab.label, limit) for tab in tabs]
+    counts = Counter(names)
+    used = set(names)
+    numbers = Counter()
+    for tab, name in zip(tabs, names):
+        if counts[name] > 1:
+            while True:
+                numbers[name] += 1
+                suffix = f" ({numbers[name]})"
+                width = limit - len(suffix) if limit is not None else None
+                label = shorten(tab.label, width) + suffix
+                if label not in used:
+                    break
+            used.add(label)
+            yield tab, label
+        else:
+            yield tab, name
+
+
 class TOPBAR_PT_project_tabs(Panel):
     bl_idname = "TOPBAR_PT_project_tabs"
     bl_label = "Project Tabs"
@@ -373,15 +442,9 @@ class TOPBAR_PT_project_tabs(Panel):
         layout.separator()
 
         dirty = _recovered or bpy.data.is_dirty
-        duplicates = {}
-        for tab in _tabs:
-            duplicates[tab.label] = duplicates.get(tab.label, 0) + 1
         column = layout.column(align=True)
-        for tab in _tabs:
+        for tab, label in _tab_labels(_tabs):
             row = column.row(align=True)
-            label = tab.label
-            if duplicates[label] > 1:
-                label += f" — {os.path.basename(os.path.dirname(tab.path))}"
             _tab_button(row, tab, label, tab is _active and dirty)
             _close_button(row, tab)
 
@@ -402,11 +465,9 @@ def _draw_topbar(self, context):
     index = _tabs.index(_active)
     start = max(0, min(index - count // 2, len(_tabs) - count))
     dirty = _recovered or bpy.data.is_dirty
-    for tab in _tabs[start:start + count]:
+    labels = list(_tab_labels(_tabs, limit=17))
+    for tab, label in labels[start:start + count]:
         item = row.row(align=True)
-        label = tab.label
-        if len(label) > 17:
-            label = label[:15] + "…"
         _tab_button(item, tab, label, tab is _active and dirty)
         if tab is _active:
             _close_button(item, tab)

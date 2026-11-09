@@ -14,20 +14,27 @@ without unpacking it. Enable **Project Tabs** if Blender leaves it disabled.
 - Click a project tab to switch to it. Hover for the full file path.
 - Right-click a tab and choose **Nickname Tab…** to give it a display name
   for the current session. Clear the field to restore the filename.
+- Duplicate display names receive numbers. Hover over any tab to check its
+  full file path.
 - Open the dropdown next to **+** to see all tabs or start a new project.
 - Click **×** on a tab to close it. You can close inactive tabs from the dropdown.
+  Closing the active tab skips unavailable neighbors and opens a blank project
+  if no other tab can load.
 - **File → Open** also adds the opened project to the strip. **Save As**
   updates the active tab to the new path.
 
 Tabs are kept for the current Blender session. Blender loads one project at
 a time, so a switch reloads the selected file and its saved workspaces. Undo
-history and running jobs reset on a project load. The add-on checks the
-destination path once before handing the load to Blender. Blender's usual save prompt
-lets you save, discard, or cancel when switching away from unsaved work. If
-you disabled Blender's save prompt, the add-on still asks before discarding
-project edits. It also confirms before leaving an autosave recovery whose
-changes Blender marks as clean. To keep edits when closing a tab, save the project before
-clicking **×**. Save an Untitled project to keep it in the strip when you
+history and running jobs reset on a project load. Blender restores the
+destination's saved window layout, which can close extra windows.
+
+The add-on checks the destination path once before handing the load to Blender.
+Blender's save prompt lets you save, discard, or cancel when switching away
+from unsaved work. Tab switching still checks for edits when the global Save
+Prompt is off, including asset catalog edits. It also confirms before leaving
+an autosave recovery whose changes Blender marks as clean. To keep edits when
+closing a tab, save the project before clicking **×**. Save an Untitled project
+to keep it in the strip when you
 switch away. If the switch prompt opens Save As for an Untitled project,
 click the destination tab again after saving.
 
