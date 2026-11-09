@@ -51,3 +51,7 @@ To run the path regression tests in disposable project folders on Linux:
 ```sh
 blender --background --factory-startup --python-exit-code 1 --python tests/path_safety.py
 ```
+
+## Contributors
+
+[ChatGPT (OpenAI Codex)](https://github.com/codex) implemented Project Tabs and validated its Blender compatibility and save-path behavior.
