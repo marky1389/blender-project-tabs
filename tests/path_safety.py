@@ -116,8 +116,9 @@ def main(root):
         addon.unregister()
 
 
-with TemporaryDirectory(prefix="project-tabs-path-safety-") as directory:
-    main(Path(directory))
+if __name__ == "__main__":
+    with TemporaryDirectory(prefix="project-tabs-path-safety-") as directory:
+        main(Path(directory))
 
-if not bpy.app.background and "--quit" in sys.argv:
-    bpy.ops.wm.quit_blender("EXEC_DEFAULT")
+    if not bpy.app.background and "--quit" in sys.argv:
+        bpy.ops.wm.quit_blender("EXEC_DEFAULT")

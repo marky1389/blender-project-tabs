@@ -1,7 +1,7 @@
 schema_version = "1.0.0"
 
 id = "project_tabs"
-version = "1.0.4"
+version = "1.0.5"
 name = "Project Tabs"
 tagline = "Open and switch between Blender projects from the top bar"
 maintainer = "Project Tabs contributors"
@@ -12,7 +12,7 @@ blender_version_min = "4.2.0"
 license = ["SPDX:GPL-3.0-or-later"]
 
 [permissions]
-files = "Open selected projects and preload their linked assets"
+files = "Open projects, cache working states, and preload linked assets"
 
 [build]
 paths_exclude_pattern = ["/.git/", "/.gitignore", "/tests/", "__pycache__/"]
