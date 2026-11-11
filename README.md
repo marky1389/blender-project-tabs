@@ -1,142 +1,330 @@
 # Project Tabs for Blender
 
-Open independent `.blend` files as tabs in Blender's top bar.
+Keep several `.blend` projects open as tabs in Blender's top bar and move
+between them the way you would in a browser.
 
 ## Install
 
 In Blender 4.2 or newer, open **Edit → Preferences → Add-ons**. In the
 top-right menu, select **Install from Disk** and choose the extension ZIP
 without unpacking it. Enable **Project Tabs** if Blender leaves it disabled.
-
-If you have separate Live Tabs windows open from version 1.0.9, use
-**Review Tabs and Quit** to save their projects or keep recovery drafts before
-installing the update and restarting Blender.
+Blender 5.2 or newer is needed for tabs that keep unsaved work in the
+background (see *Older Blender versions* below).
 
 ## Use
 
-- Click **+** in the top bar to choose a `.blend` file.
-- Click a project tab to return to its working state. Hover for the full file
-  path. An asterisk marks detected unsaved changes, including while a tab is
-  inactive.
-- Hold and drag the number beside a tab left or right to change its position.
-  You can also click the number to enter a position, including one on another
-  page. Reordering keeps the current project active.
-- Right-click a tab and choose **Nickname Tab…** to give it a display name
-  for the current session. Clear the field to restore the filename.
-- Right-click a saved tab and choose **Preload Tab Files** before switching.
-  The Project Tabs dropdown shows progress, completion, and a cancel button.
-- Duplicate display names receive numbers. Hover over any tab to check its
-  full file path.
-- Open the dropdown next to **+** to browse tabs or start a new project.
-  Use the **Page** control to jump to any group of tabs.
-- Click **×** on the active tab to close it. Right-click an inactive tab and
-  choose **Close Tab**. The dropdown also has a close button for each tab.
-  Closing the active tab skips unavailable neighbors and opens a blank
-  project if no other tab can load.
-- Use the Project Tabs **+** button to open another file and checkpoint the
-  current tab. Blender's **File → Open** follows Blender's own save prompt and
-  adds the opened project to the strip. **Save As** updates the active tab to
-  the new path.
+| To do this | Do this |
+| --- | --- |
+| Open a project in a new tab | Click **+**, use **File → Open** / **Open Recent**, or drop a `.blend` on the top bar |
+| Switch tabs | Click a tab, or press **Ctrl+Alt+Page Down** / **Page Up** |
+| Reorder tabs | Hold a tab and drag it left or right. **Esc** or right-click puts it back. Also: right-click → **Move Left** / **Move Right**, or **Ctrl+Alt+Shift+Page Down** / **Page Up** |
+| Close a tab | Click the **×** on the tab in front, or right-click any tab → **Close Tab** |
+| Rename a tab | Right-click → **Rename Tab…** (the file keeps its name) |
+| See every tab | Open the **☰** menu at the left of the strip. It shows the tab count when some tabs do not fit |
+| Start a blank project | **☰ → New Project** |
+| Close everything else | Right-click → **Close Other Tabs** (tabs with unsaved changes stay open) |
+| Quit, deciding for each unsaved tab | **File → Quit** or **Ctrl+Q** (see *Closing and quitting*) |
 
-## Working state and recovery
+Dropping a `.blend` anywhere else in Blender shows Blender's usual
+Open / Link / Append choice, with **Open in New Tab** added on Blender 5.2+.
 
-All tabs use the current Blender editor. In Blender 5.2 or newer, switching
-through the tab strip checkpoints the current project in a private local cache
-and resumes the selected tab's checkpoint. It leaves the original `.blend`
-files alone. Use normal **Save**
-or **Save As** to write a project. Save As gives an Untitled tab its first path.
-Blender can omit the asterisk for direct Python edits. The checkpoint still
-includes the live project data in that case.
-On older Blender versions, the tab strip uses the Save/Discard/Cancel workflow
-because those versions lack the autosave API needed to restore the native
-save destination.
+On macOS, **Cmd** takes the place of **Ctrl** for Undo, Redo, and Open, and
+**Page Up** / **Page Down** are **Fn+↑** / **Fn+↓**.
 
-Blender loads one project at a time. Project data and workspace state can
-round-trip. Blender resets its native Undo and Redo history and running jobs
-on file load. The loaded file can restore its own window layout. Switch from
-Object Mode, and save or
-pack modified images and resolve pending asset catalogs before switching.
-Untitled projects using a custom app template or relative external resources
-need a first Save As before they can be checkpointed. Auto Run Python Scripts
-can stay enabled for verified Untitled checkpoints. With Auto Run enabled,
-Untitled projects with registered scripts, drivers that require the Python
-interpreter, or linked Blender files need Save As before switching.
+### Each tab is its own project
 
-If a checkpoint fails, the current tab stays open. If the original file
-changes on disk, automatic restore stops to protect both versions. Choose
-**Open Draft Folder** in the dropdown to locate the working copy. Use
-Blender's **File → Recover → Auto Save** for a named project checkpoint, then
-**Save As** to a separate path if the original changed. For an Untitled
-checkpoint, open the copy as a `.blend` file and use **Save As**.
-If you use Save As to replace an open tab's original file, the displaced
-unsaved draft stays visible as a **Recovery** tab. Its tooltip identifies the
-draft to recover and save to a separate path.
+- Switching works from any mode. You come back to the same mode, selection,
+  3D view, and unsaved image edits you left.
+- Unsaved changes travel with their tab. A tab with unsaved work shows `*`,
+  also while it is in the background. Nothing is written to your `.blend`
+  until you save it with Blender's normal **Save** or **Save As**.
+- Opening a project from an untouched Untitled tab replaces that tab.
+- Opening a file that already has a tab switches to it.
 
-Closing an inactive tab keeps its checkpoint for recovery. On Blender 5.2 or
-newer, closing the active tab with unsaved edits offers **Keep Draft and
-Close**. The tab strip is session-based, and checkpoints remain available in the Draft Folder after
-Blender exits. Edits made after the last checkpoint remain in the active
-Blender project until the next switch or save, with Blender's normal autosave
-handling active work.
+### Undo in each tab
 
-## Review unsaved tabs before quitting
+Blender forgets its undo history whenever another file loads, and offers no
+way to keep it. Project Tabs works around that: when you leave a tab it steps
+back through that project's last undo steps and keeps each one as a working
+copy. When you come back, **Ctrl+Z** carries on through those steps once
+Blender's own (fresh) history runs out, and **Ctrl+Shift+Z** steps forward
+again. Each tab has its own steps.
 
-On Blender 5.2 or newer, **File → Quit**, **Ctrl+Q**, and
-**Review Tabs and Quit** in the tab dropdown show each unsaved project in order. Choose **Save**
-to write it, **Save As** to choose a new `.blend` path, or **Keep Draft** to
-leave its checkpoint available in the Draft Folder. **Cancel** stops quitting.
-An Untitled project opens the Save As file browser when you choose Save.
-Canceling or a failed save or checkpoint during review leaves Blender open.
+What to expect:
 
-Native window-close requests and the macOS application menu or **Cmd+Q** go
-through Blender's own quit workflow. Inactive checkpoints remain available.
-On a normal native exit, Project Tabs also tries to checkpoint the active tab
-when it can do so safely. Use **File → Quit** for the full review on macOS.
+- Undo steps made since you came back are instant, as always. A step from
+  before the switch reloads the project at that step, so it takes about as
+  long as switching tabs.
+- Each kept step is one more save of the project when you leave the tab.
+  **Preferences → Add-ons → Project Tabs** sets how many steps are kept
+  (8 by default, 0 turns it off) and how much time a switch may spend on them
+  (4 seconds by default). The latest step is always kept. A project that is
+  slow to save keeps fewer.
+- Making a new change after stepping back ends redo, as in any editor. If you
+  step back past changes you made after returning, the newest of them stays
+  reachable with redo; the steps in between do not.
+- **Edit → Undo** in the menu only knows Blender's own history. Use the
+  shortcut for steps from before a switch.
+- A tab that comes back with unsaved changes shows `*`, and Blender's title
+  bar marks the project as modified, the same as before you switched away.
 
-Automatic Python script execution is disabled when the add-on loads a named
-project tab. The add-on checks Untitled checkpoints for executable data before
-restoring them with Auto Run enabled. If a trusted project requires auto-run
-scripts or scripted drivers, open it through Blender's native File → Open and
-use Blender's trust controls.
+### Closing and quitting
 
-## Preloading a tab
+- A tab without unsaved changes closes at once.
+- A tab with unsaved changes asks, in a Blender dialog laid out like Blender's
+  own: **Save changes before closing?** with **Save**, **Don't Save**, and
+  **Cancel**. Saving a background tab brings it forward, saves it, closes it,
+  and returns you to where you were. An Untitled tab asks for a file name.
+- **File → Quit** and **Ctrl+Q** go through the tabs with unsaved changes one
+  at a time, starting with the tab in front and then from left to right. Each
+  tab is brought forward, with its changes on screen, and Blender asks **Save
+  changes before quitting?**:
+  - **Save** saves it (an Untitled tab asks for a file name), then moves on
+    to the next unsaved tab.
+  - **Don't Save** moves on without saving it.
+  - **Cancel** (or **Esc**) stops right there, on that tab. Nothing else
+    changes, and you can keep working.
 
-Preload reads up to 512 MiB into the operating system's file cache, starting
-with the selected `.blend` and then its known linked libraries and ordinary
-external image textures. The add-on records those dependency paths while a
-tab is active. Packed assets are already in the project or library files.
-The read runs in a separate process and stops when you switch or save.
-Preloading creates no project copies and leaves Blender in charge of its
-shader and GPU caches.
+  After the last tab, Blender quits. Tabs without unsaved changes are not
+  asked about.
+- **Closing Blender's window** (its close button, **Alt+F4**, or **Cmd+Q** on
+  macOS): Blender gives add-ons no way to step in here, so the only question
+  you get is Blender's own **Save changes before closing?** about the tab in
+  front, as without Project Tabs. A tab that came back with unsaved changes
+  counts as changed for that question too. The tabs behind it are not lost:
+  the next time Blender starts, every tab you were not asked about opens again
+  with its unsaved changes, and a message lists them. Use **File → Quit** or
+  **Ctrl+Q** when you want to go through every tab before Blender closes.
 
-This can help when files have fallen out of the operating system's cache.
-Blender still deserializes the project, evaluates the scene, and prepares
-the viewport. Those stages can dominate large or shader-heavy scenes.
+There is nothing to preload and no cache to manage.
 
-## Save behavior
+## Good to know
 
-Project Tabs opens the selected file at its original pathname. Blender's
-normal **Save** and **Save As** commands write to the active project. **Save
-Copy** leaves the active save destination unchanged. The add-on tracks each
-project by its path, including projects that have the same filename in
-different folders, and rejects paths too long for Blender's file loader.
-Blender's autosave recovery can enable compression for the next native Save.
-Choose the desired **Compress** setting in Save As when it matters.
+- Blender holds one project in memory at a time, so switching tabs loads the
+  other project. Running jobs (renders, bakes) stop when you switch.
+- Dragging moves a tab among the tabs currently shown in the top bar. Use the
+  right-click **Move** commands to carry it further.
+- Tabs keep your current windows and workspaces. The first time a project is
+  opened, its saved 3D view is read in the background and applied a moment
+  after the project appears, unless you have already moved the view.
+- Tabs follow your **Auto Run Python Scripts** preference and its excluded
+  folders, the same as **File → Open Recent**. **File → Open with Blender…**
+  opens Blender's own file picker with its Trusted Source and Load UI options.
+- Pending asset catalog edits are saved when you switch, because Blender drops
+  them when another file loads.
+- After a tab has been in the background, Blender may write the next **Save**
+  compressed. Set **Compress** in **Save As** if you need it off.
+- An Untitled project that uses a custom app template or relative external
+  paths needs one **Save As** before it can move to the background.
+- On macOS, **Cmd+Q** goes to macOS before Blender sees it and closes Blender
+  the way its window's close button does. Use **Ctrl+Q** or **File → Quit**
+  to go through each unsaved tab.
+- The recovery folder is in Blender's configuration folder, which is separate
+  for each Blender version. Tabs a Blender version leaves behind come back the
+  next time that version starts.
+
+## If something goes wrong
+
+Background tabs keep their unsaved state as working copies in a private
+recovery folder. They are deleted when you save the tab, or close it and
+choose **Don't Save**.
+
+- **A project file was changed on disk by another program** (a sync tool,
+  another Blender). A tab without unsaved work simply loads the newer file. A
+  tab with unsaved work is never merged or overwritten: you can still switch
+  away from it, and when you come back the newer file opens with your unsaved
+  state beside it as a **Recovery** tab.
+- **Files were deleted from the recovery folder while Blender runs.** A tab
+  whose working copy is gone opens its saved file instead and tells you so. An
+  Untitled tab in that state closes. A working copy changed by something else
+  is never loaded as the project; it stays as a **Recovery** tab.
+- **Blender crashed, or closed while tabs had unsaved changes.** The next
+  time Blender starts, those tabs open again with their unsaved changes as of
+  your last tab switch. For a crash, changes made after that in the tab you
+  were working in may still be in Blender's own **File → Recover → Auto
+  Save**. If the same project is already open and untouched, its unsaved
+  version opens in its place; otherwise it comes back as a **Recovery** tab
+  beside it. If another Blender is still running, its tabs stay with it.
+- **You chose Don't Save while quitting.** That tab is not brought back, but
+  its working copy stays in the recovery folder for 30 days, in case it was a
+  slip.
+
+To recover a working copy by hand, open **Preferences → Add-ons → Project Tabs →
+Open Recovery Folder** (also in the **☰** menu while a Recovery tab exists),
+open the file with **File → Recover → Auto Save**, and use **Save As**.
+Copies waiting to be reopened are never removed; other leftovers are removed
+after 30 days.
+
+## Older Blender versions
+
+Blender 4.2 to 5.1 cannot restore a project's save path from a working copy.
+There, switching away from a project with unsaved changes uses Blender's
+Save / Discard / Cancel prompt, and the File menu and Quit are left as they
+are. Everything else works the same.
+
+## Changes
+
+### 1.7
+
+Quitting and closing:
+
+- **File → Quit** and **Ctrl+Q** now go through the tabs with unsaved changes
+  one at a time, the way Clip Studio Paint does: each is brought forward and
+  asked about (**Save**, **Don't Save**, **Cancel**) before the next. This
+  replaces the single **Save All and Quit** question.
+- Questions are Blender dialogs, laid out like Blender's own **Save changes
+  before closing?** for each system. They stay open until you answer, where
+  the old pop-up menus vanished when the pointer moved away.
+- The Windows message box that appeared after closing Blender's window is
+  gone. Nothing is asked or saved from outside Blender any more.
+- Tabs with unsaved changes left behind when Blender's window is closed, when
+  Blender crashes, or when the add-on is disabled open again at the next start,
+  with a message listing them.
+- A tab that comes back with unsaved changes now counts as modified for
+  Blender too: its title bar shows it, and its own close prompt asks about it.
+  This adds no undo step.
+
+Safer:
+
+- Working copies and the list of unsaved tabs are flushed to the drive itself
+  on macOS (`F_FULLFSYNC`), not only to the drive's cache.
+- A working copy loaded by **Ctrl+Z** across a switch is now flushed to disk
+  as well, like every other copy of unsaved work.
+- Two paths that lead to the same file (letter case on macOS and Windows,
+  Unicode forms on macOS, links) always share one tab.
+- Each running Blender holds a lock on its session folder, so another Blender
+  never reopens, prunes, or takes the working copies of one still running,
+  even when the operating system reuses process numbers.
+- Leaving a tab while quitting no longer keeps undo steps that would skip the
+  changes made since you came back to it.
+- A Blender run from the command line (renders, scripts) never leaves tabs
+  behind for the next interactive start.
+
+### 1.6.1
+
+- Fixed: a change made by a script or another add-on in the first moments
+  after a tab loaded could be dropped if you then switched away without
+  touching anything. A tab now counts as settled the moment it finishes
+  loading, and every change after that counts.
+- Changes Blender gives no notice of now count too: custom properties set by
+  scripts (`obj["key"] = value`), text written by scripts, and new datablocks.
+  A tab with any of these is saved to its working copy before you leave it.
+
+### 1.6
+
+Faster:
+
+- Switching to a tab you only looked at writes nothing; the tab reopens from
+  its file or from the copy it came from.
+- Working copies are moved into the recovery folder instead of copied, and
+  read in place instead of copied again first.
+- The first visit to a project no longer waits up to a second for its saved
+  3D view.
+- **Ctrl+Z** across a switch reuses the copy the tab came from.
+- Private copies of Untitled projects skip the preview image.
+
+On a 392 MB test project, switching to a tab took 2.3 s instead of 5.0 s,
+switching after three edits (keeping their undo steps) 8.3 s instead of 13.3 s,
+and **Ctrl+Z** across a switch 2.5 s instead of 4.8 s.
+
+More reliable:
+
+- A tab whose file was changed on disk by another program no longer blocks
+  switching away from it.
+- Working copies deleted or changed outside the add-on no longer leave a tab
+  that cannot be opened, and the recovery folder is recreated if it was
+  deleted while Blender runs.
+- A staging file left by a crash during an autosave no longer blocks
+  switching.
+- A second Blender cleaning up old recovery folders no longer removes those of
+  a Blender that is still running.
+- **Ctrl+Z** across a switch never jumps over steps Blender itself dropped
+  under its **Undo Steps** limit.
+- Saving over a file that another tab has open drops that tab's outdated undo
+  steps.
+- On Windows, paths that differ only in letter case open the same tab.
+- Updating or re-enabling the add-on keeps the open tabs.
+- An interrupted save-and-close or save-and-quit can no longer leave the tabs
+  blocked.
+- Quitting with nothing unsaved goes through Blender's own check, which also
+  covers unsaved asset catalogs.
+- The tab right-click commands no longer appear on the workspace tabs.
+
+### 1.5
+
+- Ctrl+Z and Ctrl+Shift+Z keep working in each tab after switching away and
+  back.
+
+### 1.4
+
+- Hold a tab and drag to reorder it.
+- One close button, on the tab in front.
+- Closing Blender's window asks about unsaved tabs behind the one in front
+  (Windows), and the Quit prompt names the tabs concerned.
+
+### 1.3.1
+
+- Fixed a crash when choosing **Open in New Tab** from the popup Blender shows
+  after dropping a `.blend` outside the top bar.
+
+### 1.3
+
+- Tabs switch from any mode and with unsaved image edits.
+- Removed the numbered drag grips, the page control, **Preload Tab Files**,
+  the per-tab quit review, and the **Keep Recovery Draft** option.
+- Every tab has a close button. Close and Quit ask a single
+  Save / Don't Save / Cancel question, and clean tabs close without asking.
+- Dropping a project on the top bar opens it straight away.
+- Switching no longer waits on helper processes. Reading a project's saved
+  view happens beside the load.
+- Working copies are cleaned up automatically.
+- A project file that changes on disk no longer leaves its tab stuck.
+- Tabs follow the Auto Run preference instead of always disabling scripts.
 
 ## Validation
 
-Installed and tested on Linux in Blender 5.0.0, 5.0.1, 5.1.2, and 5.2.3 LTS.
-Tests compared file hashes and reopened saved projects to verify that edits
-landed in the intended files. They also covered failed saves, canceled
-switches, Save As, and Save Copy.
+Version 1.7.0 passes 297 checks in seven test runs with Blender
+5.2.3's Python module (`bpy`) on Linux, without a window. They cover opening,
+switching from Edit, Sculpt and paint modes, unsaved image edits, undo and
+redo across switches (with Blender's real undo system, including a trimmed
+history), which changes make a tab count as touched, reordering, the
+click-or-drag logic, closing, the tab-by-tab quit (order, Save, Don't Save,
+Cancel, Esc, answers that arrive after a load), closing Blender's window,
+reopening tabs after a normal close and after a crash (including the same
+project already open, a project file changed meanwhile, a second Blender
+still running, and damaged or tampered lists), pruning, Blender's own
+modified flag, files changed on disk, working copies removed or replaced,
+script trust, add-on reloads, and the 4.2–5.1 code path. The dialogs' layout
+was checked against Blender's interface functions for Windows, macOS and
+Linux. File hashes confirmed that only saved projects were written. Blender's
+5.2.3 source was read to confirm how its close prompt, dialogs, undo pushes
+and exit sequence behave.
 
-To run the path and draft regression tests in disposable project folders on Linux:
+Not verified in a running Blender window: the top bar, pressing and dragging
+tabs, menus, the dialogs as drawn on screen, drag and drop, shortcuts, and
+whether routine actions in a window (hovering, orbiting, opening menus) are
+taken for changes. That last one can only make a switch save when it did not
+need to, never skip a save. Not run on Windows or macOS: file locking,
+`F_FULLFSYNC`, the running-Blender check, and file moves while a virus scanner
+holds a file (a copy is made instead when a move is refused).
+
+## Development
+
+The repository root is the extension itself. `tests/` holds the test runs
+(excluded from the extension package). They need Blender's Python module for
+the same Blender version, for example `pip install bpy==5.2.*` with Python
+3.13, and run without a window:
 
 ```sh
-blender --background --factory-startup --python-exit-code 1 --python tests/path_safety.py
-blender --background --factory-startup --python-exit-code 1 --python tests/draft_safety.py
+python tests/test_tabs.py        # or any other tests/test_*.py
 ```
+
+Build the extension package with `blender --command extension build` from
+the repository root.
 
 ## Contributors
 
-[ChatGPT (OpenAI Codex)](https://github.com/codex) implemented Project Tabs and validated its Blender compatibility and save-path behavior.
+[ChatGPT (OpenAI Codex)](https://github.com/codex) implemented the original
+Project Tabs. Claude (Anthropic) reworked the interaction model in 1.3 and
+added per-tab undo, the speed work and the reliability fixes in 1.4–1.6, and
+the tab-by-tab quit and the reopening of unsaved tabs in 1.7.
