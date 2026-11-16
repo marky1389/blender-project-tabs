@@ -1,7 +1,7 @@
 schema_version = "1.0.0"
 
 id = "project_tabs"
-version = "1.7.0"
+version = "1.7.1"
 name = "Project Tabs"
 tagline = "Open and switch between Blender projects from the top bar"
 maintainer = "Project Tabs contributors"

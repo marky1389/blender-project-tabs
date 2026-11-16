@@ -164,6 +164,13 @@ are. Everything else works the same.
 
 ## Changes
 
+### 1.7.1
+
+- Blender 5.3 compatibility checks and regression coverage.
+- Faster project scans that exclude shared interface data.
+- Safer replacement of recovery copies and transfer of tabs from an ended
+  session when the recovery list cannot be written.
+
 ### 1.7
 
 Quitting and closing:
@@ -283,8 +290,8 @@ More reliable:
 
 ## Validation
 
-Version 1.7.0 passes 297 checks in seven test runs with Blender
-5.2.3's Python module (`bpy`) on Linux, without a window. They cover opening,
+Version 1.7.1 is checked with Blender 5.3.0 and 5.2.4 LTS's Python module
+(`bpy`) on Linux, without a window. The regression runs cover opening,
 switching from Edit, Sculpt and paint modes, unsaved image edits, undo and
 redo across switches (with Blender's real undo system, including a trimmed
 history), which changes make a tab count as touched, reordering, the
@@ -294,25 +301,27 @@ reopening tabs after a normal close and after a crash (including the same
 project already open, a project file changed meanwhile, a second Blender
 still running, and damaged or tampered lists), pruning, Blender's own
 modified flag, files changed on disk, working copies removed or replaced,
-script trust, add-on reloads, and the 4.2–5.1 code path. The dialogs' layout
+script trust, add-on reloads, and the 4.2–5.1 code path. Additional failure
+tests check that a recovery-list write failure retains the previously listed
+copy, that interrupted startup recovery keeps its source session, and that
+Undo can be retried after a disk flush fails. The dialogs' layout
 was checked against Blender's interface functions for Windows, macOS and
-Linux. File hashes confirmed that only saved projects were written. Blender's
-5.2.3 source was read to confirm how its close prompt, dialogs, undo pushes
-and exit sequence behave.
+Linux. File hashes confirmed that only saved projects were written.
 
-Not verified in a running Blender window: the top bar, pressing and dragging
-tabs, menus, the dialogs as drawn on screen, drag and drop, shortcuts, and
-whether routine actions in a window (hovering, orbiting, opening menus) are
-taken for changes. That last one can only make a switch save when it did not
-need to, never skip a save. Not run on Windows or macOS: file locking,
-`F_FULLFSYNC`, the running-Blender check, and file moves while a virus scanner
-holds a file (a copy is made instead when a move is refused).
+The installed ZIP is also tested in a running Blender 5.3.0 window on Linux,
+using OpenGL with software rendering. This checks Open, Save, Save As,
+Undo and Redo after switching named and Untitled tabs, close and quit
+cancellation, and disabling and re-enabling the add-on.
+
+Windows and macOS were not run in this validation pass. Their file locking,
+`F_FULLFSYNC`, and file moves while a virus scanner holds a file need native
+platform validation.
 
 ## Development
 
 The repository root is the extension itself. `tests/` holds the test runs
 (excluded from the extension package). They need Blender's Python module for
-the same Blender version, for example `pip install bpy==5.2.*` with Python
+the same Blender version, for example `pip install bpy==5.3.*` with Python
 3.13, and run without a window:
 
 ```sh

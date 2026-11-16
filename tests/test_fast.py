@@ -114,6 +114,15 @@ check("copied working copy restores too", x() == 52.0)
 pt._copy_draft_bytes = real_copy
 check("no stray files in the session folder", not [f for f in session_files() if f.endswith(".part") or f.startswith(("read-", "write-"))], session_files())
 
+# --- aggregate and interface data do not belong to project-content scans
+check("datablock scans exclude the aggregate and interface collections",
+      not {"all_ids", "window_managers", "screens", "workspaces", "libraries"}.intersection(pt._datablock_collections()))
+before_ui = pt._content_signature()
+manager, workspace = bpy.context.window_manager, bpy.data.workspaces[0]
+manager["project_tabs_test_ui"] = True; workspace["project_tabs_test_ui"] = True
+check("interface custom properties do not change the project-content signature", pt._content_signature() == before_ui)
+del manager["project_tabs_test_ui"]; del workspace["project_tabs_test_ui"]
+
 # --- orphaned datablocks survive without building a user map
 bpy.data.meshes.new("Spare"); bpy.data.materials.new("Loose"); native_dirty[0] = True
 real_user_map = bpy.data.user_map

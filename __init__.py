@@ -541,7 +541,7 @@ def _datablock_collections():
     # Interface data and library references are never orphans worth keeping.
     global _id_collections
     if _id_collections is None:
-        skip = {"window_managers", "screens", "workspaces", "libraries"}
+        skip = {"window_managers", "screens", "workspaces", "libraries", "all_ids"}
         _id_collections = tuple(
             prop.identifier for prop in bpy.data.bl_rna.properties
             if prop.type == "COLLECTION" and prop.identifier not in skip
@@ -601,15 +601,22 @@ def _snapshot_active(*, dirty=None, keep_previous=False, stale_ok=False):
     )
     if not stale_ok:
         _check_original(tab)
-    previous = tab.draft_path, tab.draft_stamp
+    previous = tab.draft_path, tab.draft_stamp, tab.draft_dirty, tab.draft_orphans
     tab.draft_path, tab.draft_stamp = draft, signature
     tab.draft_dirty = dirty
     tab.draft_orphans = retained
     # The list of unsaved tabs on disk names the new copy before the old one
     # goes, so a crash at any point leaves one of them listed.
-    _sync_manifest()
+    try:
+        _sync_manifest(required=True)
+    except OSError:
+        # Keep the copy that the existing list still names. The newly written
+        # copy also stays available for manual recovery, and the live project
+        # remains open because its transition has not begun.
+        tab.draft_path, tab.draft_stamp, tab.draft_dirty, tab.draft_orphans = previous
+        raise
     if previous[0] and previous[0] != draft and not keep_previous:
-        _remove_if_unchanged(*previous)
+        _remove_if_unchanged(previous[0], previous[1])
 
 
 def _remove_if_unchanged(path, stamp):
@@ -688,12 +695,19 @@ def _clear_draft(tab, *, preserve=False):
 
 def _manifest_entries():
     entries = []
+    listed = set()
     folder = os.path.normcase(_draft_directory)
     for tab in _tabs:
         if (not tab.draft_path or tab.draft_stamp is None or tab.declined
                 or not (tab.draft_dirty or tab.recovery_only)
                 or os.path.normcase(os.path.dirname(tab.draft_path)) != folder):
             continue
+        draft = os.path.normcase(tab.draft_path)
+        if draft in listed:
+            # During front-tab recovery the provisional tab and the loaded
+            # tab briefly share one copy. A restart must restore it only once.
+            continue
+        listed.add(draft)
         entries.append({
             "path": tab.path,
             "nickname": tab.nickname,
@@ -709,17 +723,17 @@ def _manifest_entries():
     return entries
 
 
-def _sync_manifest():
+def _sync_manifest(*, required=False):
     """Write this session's list of unsaved tabs, or remove it when there are none."""
     global _manifest_written
     if not _draft_directory or not _can_suspend():
-        return
+        return True
     entries = _manifest_entries()
     # "closed" tells the next start whether Blender ended normally or crashed.
     content = json.dumps({"format": 1, "pid": os.getpid(), "closed": _exiting, "tabs": entries},
                          sort_keys=True, indent=1)
     if content == _manifest_written:
-        return
+        return True
     path = os.path.join(_draft_directory, _MANIFEST_FILE)
     try:
         if not entries:
@@ -743,10 +757,14 @@ def _sync_manifest():
                 raise
             _sync_directory(_draft_directory)
         _manifest_written = content
+        return True
     except OSError as error:
         # The working copies themselves are safe; only reopening them after a
         # crash depends on this list.
         print(f"Project Tabs could not update its list of unsaved tabs: {error}")
+        if required:
+            raise OSError("Could not update the list of unsaved tabs. The previous recovery copies were kept.") from error
+        return False
 
 
 # ---------------------------------------------------------------------------
@@ -910,6 +928,9 @@ def _history_step(direction):
     if _file_stamp(path, follow_symlinks=False) != stamp:
         source.pop()
         raise OSError("That undo step is no longer available.")
+    # Cached undo steps are initially written without a disk flush. Make this
+    # one durable before loading it can publish it as the tab's recovery copy.
+    _fsync_path(path)
 
     prefix = _draft_prefix(tab) + "undo-"
     # Keep the way back: the state on screen, and, when the user has newer
@@ -951,14 +972,8 @@ def _history_step(direction):
         raise
     source.pop()
     (tab.redo_states if direction < 0 else tab.undo_states).extend(kept)
-    try:
-        # Undo steps are written without waiting for the disk. This one now
-        # holds the tab's unsaved state, so it is made to last like any other.
-        _fsync_path(path)
-    except OSError:
-        pass
-    _sync_manifest()
-    if not reused and previous[0] and previous[0] != path:
+    published = _sync_manifest()
+    if published and not reused and previous[0] and previous[0] != path:
         _remove_if_unchanged(previous[0], previous[1])
     limit = max(_undo_limit(), 1)
     while len(tab.undo_states) > limit:
@@ -3434,22 +3449,19 @@ def _entry_text(entry, key):
 
 
 def _take_left_draft(folder, entry):
-    """Move one working copy from an ended session into this one.
+    """Copy one working copy from an ended session into this one.
 
-    Returns (path, stamp, verified) or None. A copy that is not the one the
+    Returns (path, stamp, verified, source_stamp) or None. A copy that is not the one the
     list names (another size, another time written) is still kept, but only
     ever as a Recovery tab."""
     name = _entry_text(entry, "draft")
     if not name or os.path.basename(name) != name or not name.endswith("_autosave.blend"):
         return None
     source = os.path.join(folder, name)
-    try:
-        info = os.lstat(source)
-    except OSError:
+    source_stamp = _file_stamp(source, follow_symlinks=False)
+    if source_stamp is None:
         return None
-    if not stat.S_ISREG(info.st_mode) or not info.st_size:
-        return None
-    verified = info.st_size == entry.get("draft_size") and info.st_mtime_ns == entry.get("draft_mtime_ns")
+    verified = source_stamp[2] == entry.get("draft_size") and source_stamp[3] == entry.get("draft_mtime_ns")
     _session_directory()
     prefix = _draft_prefix(Project(_entry_text(entry, "path")))
     fd, target = tempfile.mkstemp(prefix=prefix, suffix="_autosave.blend", dir=_draft_directory)
@@ -3457,20 +3469,19 @@ def _take_left_draft(folder, entry):
     try:
         if not _native_path_fits(target):
             raise OSError("The recovery path is too long for Blender.")
-        os.replace(source, target)
+        # The old session must remain recoverable until this session's list
+        # durably names its replacement, including across a crash mid-restore.
+        _copy_draft_bytes(source, target, source_stamp, sync=True)
         stamp = _file_stamp(target, follow_symlinks=False)
-        if stamp is None or stamp[2] != info.st_size:
-            raise OSError("The copy changed while it was being moved.")
+        if stamp is None or stamp[2] != source_stamp[2]:
+            raise OSError("The copy changed while it was being copied.")
     except OSError:
-        if os.path.exists(target) and not os.path.exists(source):
-            # Moved but not verifiable: leave it in this session's folder.
-            return None
         try:
             os.unlink(target)
         except OSError:
             pass
         return None
-    return target, stamp, verified
+    return target, stamp, verified, source_stamp
 
 
 def _restored_file_stamp(path, entry):
@@ -3486,8 +3497,10 @@ def _restored_file_stamp(path, entry):
 def _adopt_left_session(folder, data, notes, claimed, added):
     """Bring the tabs listed for an ended session back, adding to `added` what to show and how.
 
-    Each copy is recorded the moment it is moved, so an error part way leaves
-    nothing moved without a tab."""
+    The caller retires the originals only after publishing this session's
+    recovery list. Returns their paths and stamps, and whether any copy failed."""
+    originals = []
+    incomplete = False
     for entry in data["tabs"]:
         if not isinstance(entry, dict):
             continue
@@ -3497,8 +3510,12 @@ def _adopt_left_session(folder, data, notes, claimed, added):
             continue
         taken = _take_left_draft(folder, entry)
         if taken is None:
+            name = _entry_text(entry, "draft")
+            if name and os.path.basename(name) == name and name.endswith("_autosave.blend"):
+                incomplete = incomplete or _file_stamp(os.path.join(folder, name), follow_symlinks=False) is not None
             continue
-        draft, stamp, verified = taken
+        draft, stamp, verified, source_stamp = taken
+        originals.append((os.path.join(folder, _entry_text(entry, "draft")), source_stamp))
         tab = Project(path, nickname=_entry_text(entry, "nickname")[:80], draft_path=draft, draft_stamp=stamp,
                       draft_dirty=True, recovery_only=bool(entry.get("recovery")) or not verified)
         if not verified:
@@ -3518,12 +3535,14 @@ def _adopt_left_session(folder, data, notes, claimed, added):
                     # The same project is open in front, straight from its file,
                     # and untouched. Open the unsaved version in its place.
                     claimed.add(existing)
+                    _tabs.append(tab)
                     added.append(("replace", existing, tab))
                     continue
                 tab.recovery_only = True
                 notes.append(f"{tab.label} is already open, so its unsaved copy is kept as a Recovery tab.")
         _tabs.append(tab)
         added.append(("add", tab, tab))
+    return originals, incomplete
 
 
 def _replace_front(existing, restored):
@@ -3549,7 +3568,8 @@ def _replace_front(existing, restored):
         (existing.draft_path, existing.draft_stamp, existing.draft_dirty,
          existing.draft_orphans, existing.file_stamp) = previous
         restored.recovery_only = True
-        _tabs.append(restored)
+        if restored not in _tabs:
+            _tabs.append(restored)
         return restored
 
 
@@ -3577,18 +3597,31 @@ def _reopen_left_tabs(context):
     added, notes, claimed, crashed = [], [], set(), False
     with context.temp_override(**override):
         for _written, folder, data, lock in sessions:
+            first_added = len(added)
+            previous_claimed = claimed.copy()
             try:
                 crashed = crashed or not data.get("closed")
-                _adopt_left_session(folder, data, notes, claimed, added)
+                originals, incomplete = _adopt_left_session(folder, data, notes, claimed, added)
                 # This session now lists the tabs. The old list goes after.
-                _sync_manifest()
-                try:
-                    os.unlink(os.path.join(folder, _MANIFEST_FILE))
-                    _sync_directory(folder)
-                except OSError:
-                    pass
+                _sync_manifest(required=True)
+                for path, stamp in originals:
+                    _remove_if_unchanged(path, stamp)
+                if not incomplete and all(not os.path.lexists(path) for path, _stamp in originals):
+                    try:
+                        os.unlink(os.path.join(folder, _MANIFEST_FILE))
+                        _sync_directory(folder)
+                    except OSError:
+                        pass
             except Exception as error:
                 # One damaged session must not keep the others from coming back.
+                # The source copies are still listed in their old session.
+                # Drop this attempt's copies so retrying cannot duplicate tabs.
+                for _kind, _existing, tab in added[first_added:]:
+                    if tab in _tabs:
+                        _tabs.remove(tab)
+                    _remove_if_unchanged(tab.draft_path, tab.draft_stamp)
+                del added[first_added:]
+                claimed = previous_claimed
                 print(f"Project Tabs could not reopen tabs from {folder}: {error}")
             finally:
                 _release_lock(lock)
@@ -3597,7 +3630,10 @@ def _reopen_left_tabs(context):
         for kind, existing, tab in added:
             if kind == "replace":
                 try:
-                    tab = _replace_front(existing, tab)
+                    restored = tab
+                    tab = _replace_front(existing, restored)
+                    if tab is not restored and restored in _tabs:
+                        _tabs.remove(restored)
                 except Exception as error:
                     # Keep the copy reachable whatever went wrong.
                     print(f"Project Tabs kept the unsaved copy of {tab.label} apart: {error}")

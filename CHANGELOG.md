@@ -1,7 +1,19 @@
 # Changelog
 
 All notable changes to Project Tabs for Blender, starting from the original
-version 1.2.1. Each version is tagged in the repository (`v1.2.1` … `v1.7.0`).
+version 1.2.1.
+
+## 1.7.1
+
+- Check compatibility with Blender 5.3 and retain the Blender 5.2 workflow.
+- Exclude Blender's aggregate data collection from the project scan, avoiding
+  duplicate work and treating shared interface properties as project edits.
+- Keep the previously listed recovery copy when publishing a replacement
+  recovery list fails.
+- Retain an ended session's source copies until the receiving session has
+  recorded its recovery copies.
+- Flush an undo copy before loading it, so a disk flush failure can be
+  retried while the current working state remains open.
 
 ## 1.7.0
 
