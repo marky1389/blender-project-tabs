@@ -2757,10 +2757,18 @@ def _forgive_browser_updates():
     Opening and closing the browser's window makes Blender evaluate the scene
     again. Without this, a tab left untouched would count as touched and keep
     a working copy for nothing. Real changes still show: as an undo step,
-    Blender's modified flag, or a different content signature."""
+    Blender's modified flag, or a different content signature.
+
+    Closing the window leaves the scene to be evaluated by the next pass of
+    Blender's main loop, which comes after the file is chosen; any `bpy.ops`
+    call made meanwhile evaluates it first. So it is evaluated here, before
+    the updates are forgiven."""
     global _browse_baseline, _touched
     baseline, _browse_baseline = _browse_baseline, None
-    if (baseline == (_load_generation, True) and _touched
+    if baseline != (_load_generation, True):
+        return
+    _evaluate_pending()
+    if (_touched
             and not (_history_changed or _blender_modified() or _native_can(-1))):
         _touched = False
 

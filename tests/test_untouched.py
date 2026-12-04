@@ -170,6 +170,16 @@ go(tabB); go(tabA)
 pt._browse_baseline = (pt._load_generation - 1, True); pt._mark_touched(); pt._forgive_browser_updates()
 check("nothing is forgiven across a load", not pt._untouched_since_load())
 go(tabB); go(tabA)
+def window_closes():
+    pt._mark_touched()                                    # the browser's window opens...
+    bpy.data.objects["Cube"].update_tag()                 # ...and closing it leaves the scene to evaluate
+go(tabB); go(tabA)
+browse(then=window_closes)
+del writes[:]
+go(tabB)                                                  # any bpy.ops call evaluates the scene first
+check("what the browser's window leaves to evaluate later is no change either",
+      tabA.label not in writes, writes)
+go(tabA)
 browse(then=lambda: (pt._mark_touched(), bpy.data.objects["Cube"].__setitem__("note", 1)))
 check("a script's change the fingerprint sees still counts", not pt._untouched_since_load())
 del bpy.data.objects["Cube"]["note"]
