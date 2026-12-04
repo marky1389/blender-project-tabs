@@ -317,9 +317,12 @@ More reliable:
 ## Validation
 
 Version 1.7.2 is checked with the Python modules (`bpy`) of Blender 5.3.0,
-5.2.5 LTS, 5.1.2 and 4.2.0 on Linux, without a window: 377 checks on 5.3,
-329 on 5.2, and the 4.2–5.1 code path on 5.1 and 4.2. Blender 5.3 projects
-are covered by their own run (`tests/test_blender_projects.py`). Version
+5.2.5 LTS, 5.1.2 and 4.2.0 on Linux, without a window: 402 checks on 5.3,
+345 on 5.2, and the 4.2–5.1 code path on 5.1 and 4.2. The same runs pass in
+a full Blender 5.3.0 on macOS, started in the background: 402 checks.
+Blender 5.3 projects are covered by their own run
+(`tests/test_blender_projects.py`), and `tests/test_outcome_matrix.py` ran
+800 random steps each on 5.3 and 5.2 (10,524 and 8,445 checks). Version
 1.7.1 was checked with Blender 5.3.0 and 5.2.4 LTS. The regression runs cover opening,
 switching from Edit, Sculpt and paint modes, unsaved image edits, undo and
 redo across switches (with Blender's real undo system, including a trimmed
@@ -337,14 +340,18 @@ Undo can be retried after a disk flush fails. The dialogs' layout
 was checked against Blender's interface functions for Windows, macOS and
 Linux. File hashes confirmed that only saved projects were written.
 
-The 1.7.1 ZIP was also tested in a running Blender 5.3.0 window on Linux,
-using OpenGL with software rendering. This checks Open, Save, Save As,
-Undo and Redo after switching named and Untitled tabs, close and quit
-cancellation, and disabling and re-enabling the add-on.
+The 1.7.2 package was also used by hand in a Blender 5.3.0 window on macOS:
+**Cmd+O**, switching between files in Blender projects and outside them,
+**Cmd+Z** and **Cmd+Shift+Z** across a switch, Auto Pack, the close dialog
+and the quit review with each answer, dragging tabs, a forced quit followed
+by **Unsaved Tabs Reopened**, and a project with an ACES color
+configuration (a tab with unsaved changes comes back with the project's
+colors and saves without Blender's color prompt). The 1.7.1 package was
+tested the same way in a Blender 5.3.0 window on Linux.
 
-Windows and macOS were not run in this validation pass. Their file locking,
-`F_FULLFSYNC`, and file moves while a virus scanner holds a file need native
-platform validation.
+Windows was not run in this validation pass. The test workflow runs there,
+but file locking, and file moves while a virus scanner holds a file, need
+validation on a Windows machine.
 
 ## Development
 

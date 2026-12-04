@@ -28,6 +28,9 @@ version 1.2.1.
   pointer next passes over it.
 - Turning the add-on off finishes its clean-up even where Blender has already
   unloaded its own menus.
+- The tests also run in a full Blender (they were written for the `bpy`
+  module), and use **Cmd** for Undo and Redo on macOS. They pass in Blender
+  5.3.0 on macOS.
 - **File → External Data → Automatically Pack Resources** is kept with each
   tab. Blender's autosave recovery turned it off whenever a tab with unsaved
   changes came back, so a later save could leave external files unpacked.
