@@ -284,10 +284,16 @@ check("Project Tabs knows the flag is its own, so it still notices real changes 
       pt._tagged == pt._load_generation and not pt._blender_modified())
 
 # --- 11. one project, one tab, however its path is spelled --------------------------------
-link = os.path.join(d, "link-to-alpha.blend"); os.symlink(A, link)
-hard = os.path.join(d, "hard-alpha.blend"); os.link(A, hard)
-check("a link or a second name for the same file is the same project",
-      pt._same_path(A, link) and pt._same_path(A, hard) and not pt._same_path(A, B) and pt._same_path("", ""))
+link = os.path.join(d, "link-to-alpha.blend")
+hard = os.path.join(d, "hard-alpha.blend")
+check("a second name for the same file is the same project",
+      _load.try_link(os.link, A, hard) and pt._same_path(A, hard) and not pt._same_path(A, B) and pt._same_path("", ""))
+if _load.try_link(os.symlink, A, link):
+    check("so is a link to it", pt._same_path(A, link))
+else:
+    print("note: this system does not allow symbolic links here; skipped the link check")
+check("a path that differs only in letter case is the same project where the file system ignores case",
+      pt._same_path(A, A.upper()) == os.path.exists(A.upper()))
 
 pt.unregister(); sys.modules.pop(pt._SESSION_KEY, None)
 print(f"\n{len(passed)} checks passed")

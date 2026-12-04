@@ -139,16 +139,15 @@ check("excluded folder: untrusted", pt._trusted(B) is False)
 prefs.autoexec_paths.remove(entry); prefs.filepaths.use_scripts_auto_execute = False
 
 # --- saved-view reader runs beside the load and never blocks for long
-stub = os.path.join(d, "fake-blender")
-open(stub, "w").write('#!/bin/sh\nsleep 0.4\nfor a; do last="$a"; done\necho \'[{"window": 1, "scene": null, "layer": "x", "views": []}]\' > "$last"\n')
-os.chmod(stub, 0o755)
+stub = _load.fake_blender(d, 'time.sleep(0.4)\nopen(sys.argv[-1], "w").write(\'[{"window": 1, "scene": null, "layer": "x", "views": []}]\')\n')
 bpy.app.binary_path = stub
 t0 = time.monotonic(); job = vs.SavedViewReader(B)
 check("reader returns immediately", time.monotonic() - t0 < 0.2 and job.poll() is None)
 check("reader result arrives without the window pointer", job.poll(wait=3.0) == [{"scene": None, "layer": "x", "views": []}])
 job = vs.SavedViewReader(B); job.close()
 check("closing a running reader is safe", job.poll() == [])
-open(stub, "w").write("#!/bin/sh\nexit 37\n")
+stub = _load.fake_blender(d, "sys.exit(37)\n")
+bpy.app.binary_path = stub
 job = vs.SavedViewReader(B)
 check("failed reader yields no view", job.poll(wait=3.0) == [])
 bpy.app.binary_path = ""

@@ -1,0 +1,41 @@
+# Runs the Project Tabs test suite on Windows, macOS and Linux with Blender's
+# official Python module (bpy) for each supported Blender line. Windowless:
+# the interface itself still needs a check in Blender before a release.
+name: Tests
+
+on:
+  push:
+  pull_request:
+  workflow_dispatch:
+
+jobs:
+  tests:
+    name: ${{ matrix.os }} / Blender ${{ matrix.blender }}
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 30
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [windows-latest, macos-latest, ubuntu-latest]
+        blender: ["5.3.0", "5.2.5", "5.1.2", "4.2.0"]
+        include:
+          - blender: "5.3.0"
+            python: "3.13"
+          - blender: "5.2.5"
+            python: "3.13"
+          - blender: "5.1.2"
+            python: "3.13"
+          - blender: "4.2.0"
+            python: "3.11"
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: ${{ matrix.python }}
+      - name: Libraries bpy needs on Linux
+        if: runner.os == 'Linux'
+        run: sudo apt-get update && sudo apt-get install -y --no-install-recommends libxi6 libxxf86vm1 libxfixes3 libxrender1 libgl1 libegl1 libxkbcommon0 libsm6
+      - name: Install Blender ${{ matrix.blender }} as a Python module
+        run: python -m pip install "bpy==${{ matrix.blender }}"
+      - name: Run every test
+        run: python tests/run_all.py

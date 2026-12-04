@@ -22,6 +22,35 @@ def load():
     return module
 
 
+def fake_blender(folder, body):
+    """Write a stand-in for Blender's executable that runs `body` (Python) with this Python.
+
+    A shell script on Linux and macOS, a .cmd file on Windows."""
+    script = os.path.join(folder, "fake_blender.py")
+    with open(script, "w", encoding="utf-8") as stream:
+        stream.write("import sys, time\n" + body)
+    if os.name == "nt":
+        launcher = os.path.join(folder, "fake-blender.cmd")
+        with open(launcher, "w", encoding="utf-8") as stream:
+            stream.write(f'@"{sys.executable}" "{script}" %*\r\n')
+    else:
+        launcher = os.path.join(folder, "fake-blender")
+        with open(launcher, "w", encoding="utf-8") as stream:
+            stream.write(f'#!/bin/sh\nexec "{sys.executable}" "{script}" "$@"\n')
+        os.chmod(launcher, 0o755)
+    return launcher
+
+
+def try_link(make, source, target):
+    """Make a symbolic or hard link, or return False where the system does not allow it
+    (Windows without Developer Mode or administrator rights)."""
+    try:
+        make(source, target)
+    except (OSError, NotImplementedError):
+        return False
+    return True
+
+
 def skip_before(version, reason):
     """End this test run early, successfully, on Blender versions before `version`."""
     import bpy

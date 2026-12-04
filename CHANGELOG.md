@@ -22,6 +22,11 @@ version 1.2.1.
 - **File → External Data → Automatically Pack Resources** is kept with each
   tab. Blender's autosave recovery turned it off whenever a tab with unsaved
   changes came back, so a later save could leave external files unpacked.
+- Tests run on Windows as well: the stand-in Blender used by the saved-view
+  tests is a Python script with a `.cmd` launcher there, and the link checks
+  fall back where Windows does not allow symbolic links. A GitHub Actions
+  workflow runs every test on Windows, macOS and Linux for Blender 5.3, 5.2 LTS,
+  5.1 and 4.2 LTS.
 - Tests: `tests/test_blender_projects.py` (Blender 5.3), `tests/test_file_settings.py`,
   `tests/test_legacy.py` for the Blender 4.2–5.1 code path, and
   `tests/run_all.py`. Runs that do not apply to a Blender version skip

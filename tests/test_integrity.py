@@ -136,7 +136,10 @@ r = go(tabB)
 check("a leftover staging file no longer blocks leaving the tab", r == {"FINISHED"} and not os.path.lexists(stage) and tabA.draft_dirty)
 go(tabA); edit(12.0)
 target = os.path.join(d, "victim.blend"); open(target, "w").write("keep me")
-os.symlink(target, stage)
+if not _load.try_link(os.symlink, target, stage):
+    # Windows without Developer Mode: a link cannot be planted, so put a folder
+    # there instead, which is refused the same way.
+    os.mkdir(stage)
 def refused():
     try:
         return go(tabB)
@@ -146,7 +149,7 @@ r, said = messages(refused)
 check("a link there is refused, and nothing is written through it",
       "CANCELLED" in r and pt._active is tabA and open(target).read() == "keep me"
       and any("staging path" in m for m in said), (r, said))
-os.unlink(stage)
+os.rmdir(stage) if os.path.isdir(stage) and not os.path.islink(stage) else os.unlink(stage)
 check("with the link gone, leaving works again", go(tabB) == {"FINISHED"})
 
 # --- Save As over a file another tab holds drops that tab's undo steps

@@ -353,6 +353,8 @@ python tests/test_tabs.py        # or any single tests/test_*.py
 ```
 
 Runs that do not apply to a Blender version end early with `skip:`.
+`.github/workflows/tests.yml` runs them on Windows, macOS and Linux for
+Blender 5.3, 5.2 LTS, 5.1 and 4.2 LTS on every push and pull request.
 
 Build the extension package with `blender --command extension build` from
 the repository root.

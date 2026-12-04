@@ -23,6 +23,8 @@ for path in sorted(glob.glob(os.path.join(here, "test_*.py"))):
         failed.append(name)
         reason = next((line for line in lines if line.startswith("FAIL")), "") or (run.stderr.strip().splitlines() or [""])[-1]
         print(f"FAIL  {name:28} {checks:4} checks passed before: {reason}")
+        tail = (run.stdout + run.stderr).splitlines()[-40:]
+        print("      " + "\n      ".join(tail))
     else:
         print(f"{'skip' if skipped else 'ok':5} {name:28} {checks:4} checks  {skipped[5:].strip()}")
 print(f"\n{total} checks passed" + (f", {len(failed)} run(s) failed: {', '.join(failed)}" if failed else ""))

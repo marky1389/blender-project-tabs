@@ -15,4 +15,4 @@ license = ["SPDX:GPL-3.0-or-later"]
 files = "Open projects and keep copies of unsaved tabs across restarts"
 
 [build]
-paths_exclude_pattern = ["/.git/", "/.gitignore", "/tests/", "/dist/", "__pycache__/", "*.zip"]
+paths_exclude_pattern = ["/.git/", "/.github/", "/.gitignore", "/tests/", "/dist/", "__pycache__/", "*.zip"]
