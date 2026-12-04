@@ -20,3 +20,12 @@ def load():
     sys.modules["project_tabs"] = module
     spec.loader.exec_module(module)
     return module
+
+
+def skip_before(version, reason):
+    """End this test run early, successfully, on Blender versions before `version`."""
+    import bpy
+
+    if bpy.app.version < version:
+        print(f"skip: Blender {bpy.app.version_string}: {reason}")
+        sys.exit(0)

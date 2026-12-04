@@ -3,6 +3,30 @@
 All notable changes to Project Tabs for Blender, starting from the original
 version 1.2.1.
 
+## 1.7.2
+
+- Blender 5.3 projects: a tab restored from its working copy (switching back
+  to a tab with unsaved changes, **Ctrl+Z** across a switch, tabs reopened
+  after a crash) is reconnected to the Blender project its file belongs to.
+  Blender's **Recover Auto Save** picks the project from the path of the file
+  it reads, which for a working copy is outside every project, and so left
+  the tab without its Project menu, path variables and asset libraries until
+  the next save. A copy saved into the session folder and removed again makes
+  Blender pick the project from the tab's own path. If that fails, the switch
+  goes ahead and says that saving the tab reconnects it.
+- A project with its own color configuration (ACES, a custom OpenColorIO
+  file) is only applied by Blender when it opens a file, so a tab restored
+  from its working copy shows Blender's default colors and may have its
+  display and view settings adjusted. The first time this happens to a tab,
+  Project Tabs says so and how to get the project's colors back.
+- **File → External Data → Automatically Pack Resources** is kept with each
+  tab. Blender's autosave recovery turned it off whenever a tab with unsaved
+  changes came back, so a later save could leave external files unpacked.
+- Tests: `tests/test_blender_projects.py` (Blender 5.3), `tests/test_file_settings.py`,
+  `tests/test_legacy.py` for the Blender 4.2–5.1 code path, and
+  `tests/run_all.py`. Runs that do not apply to a Blender version skip
+  instead of failing.
+
 ## 1.7.1
 
 - Check compatibility with Blender 5.3 and retain the Blender 5.2 workflow.

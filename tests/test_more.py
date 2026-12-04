@@ -4,6 +4,7 @@ sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import bpy
 bpy.ops.wm.read_factory_settings(use_empty=False)
 import _load; pt = _load.load()
+_load.skip_before((5, 2, 0), "tabs keep unsaved changes from Blender 5.2 on; see test_legacy.py")
 from project_tabs import _view_state as vs
 
 d = tempfile.mkdtemp(prefix="pt-test2-")

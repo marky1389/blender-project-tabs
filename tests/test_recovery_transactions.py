@@ -14,6 +14,7 @@ import bpy
 import _load
 
 pt = _load.load()
+_load.skip_before((5, 2, 0), "tabs keep unsaved changes from Blender 5.2 on; see test_legacy.py")
 root = Path(tempfile.mkdtemp(prefix="pt-recovery-transactions-"))
 os.environ["BLENDER_USER_CONFIG"] = str(root / "config")
 passed = []

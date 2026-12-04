@@ -116,6 +116,16 @@ There is nothing to preload and no cache to manage.
   compressed. Set **Compress** in **Save As** if you need it off.
 - An Untitled project that uses a custom app template or relative external
   paths needs one **Save As** before it can move to the background.
+- Blender 5.3 projects (a folder with a `.blender_project` folder) follow the
+  tab in front: a tab whose file lies in a project brings that project with
+  it, including when it comes back with unsaved changes. If the project has
+  its own color configuration (ACES or a custom OpenColorIO file), Blender
+  only applies it when it opens a file, and it reads a tab's unsaved changes
+  with its default colors instead; Project Tabs says so the first time. Save
+  the tab and use **File → Revert** to see it with the project's colors. An
+  Untitled tab stays in the project that was active when it was made or last
+  shown, as **File → New** does.
+- **File → External Data → Automatically Pack Resources** stays with each tab.
 - On macOS, **Cmd+Q** goes to macOS before Blender sees it and closes Blender
   the way its window's close button does. Use **Ctrl+Q** or **File → Quit**
   to go through each unsaved tab.
@@ -163,6 +173,16 @@ Save / Discard / Cancel prompt, and the File menu and Quit are left as they
 are. Everything else works the same.
 
 ## Changes
+
+### 1.7.2
+
+- Blender 5.3 projects: a tab with unsaved changes now comes back in its
+  Blender project, with its path variables, asset libraries and Project menu.
+  Blender's own **Recover → Auto Save** left it without one. A project with
+  its own color configuration gets a one-time note on how to see its colors.
+- **Automatically Pack Resources** no longer turns itself off when a tab with
+  unsaved changes comes back.
+- Tests for the Blender 4.2–5.1 code path and a runner for all tests.
 
 ### 1.7.1
 
@@ -290,8 +310,11 @@ More reliable:
 
 ## Validation
 
-Version 1.7.1 is checked with Blender 5.3.0 and 5.2.4 LTS's Python module
-(`bpy`) on Linux, without a window. The regression runs cover opening,
+Version 1.7.2 is checked with the Python modules (`bpy`) of Blender 5.3.0,
+5.2.5 LTS, 5.1.2 and 4.2.0 on Linux, without a window: 377 checks on 5.3,
+329 on 5.2, and the 4.2–5.1 code path on 5.1 and 4.2. Blender 5.3 projects
+are covered by their own run (`tests/test_blender_projects.py`). Version
+1.7.1 was checked with Blender 5.3.0 and 5.2.4 LTS. The regression runs cover opening,
 switching from Edit, Sculpt and paint modes, unsaved image edits, undo and
 redo across switches (with Blender's real undo system, including a trimmed
 history), which changes make a tab count as touched, reordering, the
@@ -308,7 +331,7 @@ Undo can be retried after a disk flush fails. The dialogs' layout
 was checked against Blender's interface functions for Windows, macOS and
 Linux. File hashes confirmed that only saved projects were written.
 
-The installed ZIP is also tested in a running Blender 5.3.0 window on Linux,
+The 1.7.1 ZIP was also tested in a running Blender 5.3.0 window on Linux,
 using OpenGL with software rendering. This checks Open, Save, Save As,
 Undo and Redo after switching named and Untitled tabs, close and quit
 cancellation, and disabling and re-enabling the add-on.
@@ -325,8 +348,11 @@ the same Blender version, for example `pip install bpy==5.3.*` with Python
 3.13, and run without a window:
 
 ```sh
-python tests/test_tabs.py        # or any other tests/test_*.py
+python tests/run_all.py          # every run, with a summary
+python tests/test_tabs.py        # or any single tests/test_*.py
 ```
+
+Runs that do not apply to a Blender version end early with `skip:`.
 
 Build the extension package with `blender --command extension build` from
 the repository root.

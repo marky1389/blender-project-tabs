@@ -46,6 +46,9 @@ class Project:
     # stays in the recovery folder, but the tab is not brought back.
     declined: bool = False
     views: list | None = None
+    # File > External Data > Automatically Pack Resources as the tab was left.
+    # Blender's autosave recovery drops this setting.
+    autopack: bool | None = None
     undo_states: list = field(default_factory=list)
     redo_states: list = field(default_factory=list)
     tab_id: str = field(default_factory=lambda: uuid4().hex)
@@ -104,6 +107,12 @@ _tagged = None
 _dialogs = {}
 _answers = []
 _restore_attempts = 0
+# What the last tab load could not do, for the command that asked for it to report,
+# and the tab whose color note it is, if it is one.
+_load_notice = ""
+_load_notice_tab = ""
+# Tabs already told that their Blender project's colors apply on the next open.
+_color_notices = set()
 
 
 def _project_path(path):
@@ -959,6 +968,7 @@ def _history_step(direction):
 
     previous = tab.draft_path, tab.draft_stamp, tab.draft_dirty, tab.draft_orphans
     tab.draft_path, tab.draft_stamp, tab.draft_dirty, tab.draft_orphans = path, stamp, True, orphans
+    tab.autopack = bpy.data.use_autopack
     try:
         _remember_tab_view()
         with _loading_tab(tab):
@@ -1042,6 +1052,7 @@ def _check_draft(tab):
 
 
 def _restore_draft(tab):
+    _clear_load_notice()
     _check_draft(tab)
     if not tab.path:
         _check_untitled()
@@ -1078,7 +1089,136 @@ def _restore_draft(tab):
             data = getattr(bpy.data, collection).get((name, None))
             if data is not None:
                 data.use_fake_user = False
+        if tab.autopack is not None and bpy.data.use_autopack != tab.autopack:
+            bpy.data.use_autopack = tab.autopack
+        if tab.path:
+            _reattach_project(tab)
     return result
+
+
+# ---------------------------------------------------------------------------
+# Blender projects (Blender 5.3 and later). A folder that holds a
+# `.blender_project` folder is a project, and Blender picks the project from
+# the path of each file it reads or saves. Recover Auto Save goes by the path
+# of the working copy, which lies outside every project, so a tab restored
+# that way would come back without its project: no Project menu, no project
+# path variables or asset libraries, until the user saved it.
+
+_BLENDER_PROJECT_FOLDER = ".blender_project"
+
+
+def _blender_projects_supported():
+    return hasattr(bpy.data, "project")
+
+
+def _project_root_of(path):
+    """The Blender project folder that holds the file at `path`, found the way Blender finds it, or ""."""
+    if not path or not _blender_projects_supported():
+        return ""
+    folder = os.path.dirname(path)
+    while folder:
+        if os.path.isdir(os.path.join(folder, _BLENDER_PROJECT_FOLDER)):
+            return folder
+        parent = os.path.dirname(folder)
+        if parent == folder:
+            break
+        folder = parent
+    return ""
+
+
+def _active_project_root():
+    project = getattr(bpy.data, "project", None)
+    return project.root_path if project is not None else ""
+
+
+def _reattach_project(tab):
+    """Give a tab restored from its working copy the Blender project its file belongs to.
+
+    Blender activates the project of the open file's path whenever it saves,
+    Save Copy included. A copy saved into this session's folder, and removed
+    again, is enough. Returns whether the tab is in its project."""
+    global _load_notice
+    root = _project_root_of(tab.path)
+    if not root or _same_path(_active_project_root(), root):
+        return True
+    preferences = bpy.context.preferences
+    files = preferences.filepaths
+    preview = getattr(files, "file_preview_type", None)
+    dirty_preferences = preferences.is_dirty
+    autopack = bpy.data.use_autopack
+    error = ""
+    try:
+        with tempfile.TemporaryDirectory(prefix="project-", dir=_session_directory(),
+                                         ignore_cleanup_errors=True) as directory:
+            copy = os.path.join(directory, "Project.blend")
+            if not _native_path_fits(copy + "@"):
+                raise OSError("The recovery path is too long for Blender.")
+            try:
+                # The copy is thrown away: no preview render, and no packing
+                # of external files into the open project on its account.
+                if preview not in (None, "NONE"):
+                    files.file_preview_type = "NONE"
+                if autopack:
+                    bpy.data.use_autopack = False
+                bpy.ops.wm.save_as_mainfile(
+                    "EXEC_DEFAULT", filepath=copy, copy=True, relative_remap=False, compress=False,
+                )
+            finally:
+                if autopack:
+                    bpy.data.use_autopack = True
+                if preview not in (None, "NONE"):
+                    files.file_preview_type = preview
+                    preferences.is_dirty = dirty_preferences
+    except (OSError, RuntimeError) as failure:
+        error = str(failure).strip()
+    if _same_path(_active_project_root(), root):
+        _note_project_colors(tab)
+        return True
+    print(f"Project Tabs could not reconnect {tab.label} to its Blender project {root}: {error}".rstrip(": "))
+    _load_notice = (f"{tab.label} belongs to the Blender project in {root}, but Blender did not reconnect "
+                    f"it after restoring its unsaved changes. Save the tab to reconnect it.")
+    return False
+
+
+def _note_project_colors(tab):
+    """Say once per tab when its project has its own color configuration.
+
+    Blender loads a project's OpenColorIO configuration while it reads a file
+    from the project. The working copy was read outside it, with Blender's
+    own configuration, and Blender adjusted the scene's display and view
+    settings to that one. Reconnecting the project afterwards does not reload
+    colors; only opening the saved file does."""
+    global _load_notice, _load_notice_tab
+    project = getattr(bpy.data, "project", None)
+    try:
+        own_colors = project is not None and project.ocio_config != "BLENDER"
+    except (AttributeError, TypeError):
+        own_colors = False
+    if not own_colors or tab.tab_id in _color_notices:
+        return
+    _load_notice_tab = tab.tab_id
+    _load_notice = (f"{tab.label}'s Blender project uses its own color configuration, which Blender applies "
+                    f"only when it opens a file. This tab came back with Blender's default colors, and its "
+                    f"display and view settings may have changed. Save the tab and use File > Revert to see "
+                    f"it with the project's colors, then check those settings.")
+
+
+def _clear_load_notice():
+    global _load_notice, _load_notice_tab
+    _load_notice, _load_notice_tab = "", ""
+
+
+def _take_load_notice(operator=None):
+    """Hand over what the last tab load could not do, reported through `operator` if given.
+
+    The caller shows it, so a color note counts as given from here on."""
+    notice, tab_id = _load_notice, _load_notice_tab
+    _clear_load_notice()
+    if notice and tab_id:
+        _color_notices.add(tab_id)
+    if notice and operator is not None:
+        _tell(operator, "WARNING", notice)
+    return notice
 
 
 def _redraw_topbar():
@@ -1257,6 +1397,7 @@ def _untouched_since_load():
 
 def _leave_active(source, dirty, *, undo=True):
     """Record the project being left. Returns how many undo steps were walked back."""
+    source.autopack = bpy.data.use_autopack
     stale = _original_changed(source)
     if stale and not dirty:
         # Nothing unsaved, and the file on disk is newer. There is nothing to
@@ -1706,6 +1847,7 @@ def _restore_tab_view(tab):
 def _load_tab(tab, *, remember=True):
     global _legacy_view_request
     _legacy_view_request = None
+    _clear_load_notice()
     if remember:
         _remember_tab_view()
     _start_view_reader(tab)
@@ -2091,6 +2233,8 @@ class _ProjectTransition(_DiscardConfirmation):
             return {"CANCELLED"}
         finally:
             _sync_manifest()
+        if "FINISHED" in result:
+            _take_load_notice(self)
         if changed_underneath and "FINISHED" in result:
             _tell(
                 self, "WARNING",
@@ -2481,10 +2625,13 @@ class _HistoryStep:
 
     def execute(self, _context):
         try:
-            return {"FINISHED"} if _history_step(self._direction) else {"CANCELLED"}
+            if not _history_step(self._direction):
+                return {"CANCELLED"}
         except (OSError, RuntimeError) as error:
             self.report({"ERROR"}, str(error))
             return {"CANCELLED"}
+        _take_load_notice(self)
+        return {"FINISHED"}
 
 
 class PROJECT_TABS_OT_undo(_HistoryStep, Operator):
@@ -2793,11 +2940,14 @@ class PROJECT_TABS_OT_close(Operator):
             _begin_review([tab], "CLOSE", closing=tab)
             return {"FINISHED"}
         recovery = tab.recovery_only
+        loads_another = tab is _active
         try:
             skipped = _close_tab(tab)
         except RuntimeError as error:
             self.report({"ERROR"}, str(error))
             return {"CANCELLED"}
+        if loads_another:
+            _take_load_notice(self)
         if recovery:
             self.report({"INFO"}, "The recovery copy stays in the recovery folder.")
         if skipped:
@@ -3634,6 +3784,9 @@ def _reopen_left_tabs(context):
                     tab = _replace_front(existing, restored)
                     if tab is not restored and restored in _tabs:
                         _tabs.remove(restored)
+                    notice = _take_load_notice()
+                    if notice:
+                        notes.append(notice)
                 except Exception as error:
                     # Keep the copy reachable whatever went wrong.
                     print(f"Project Tabs kept the unsaved copy of {tab.label} apart: {error}")
