@@ -1285,18 +1285,23 @@ def _redraw_topbar():
     area = getattr(bpy.context, "area", None)
     if area and area.type == "TOPBAR":
         area.tag_redraw()
-        return
-    # From a timer or a handler there is no area in context: tabs reopened
-    # after a crash, for one, would not show until the pointer passed over
-    # the top bar. Redraw the top bar of every window instead.
+
+
+def _redraw_every_topbar():
+    """Redraw the tab strip of every window from a timer.
+
+    The top bar is one of a window's global areas, which Python cannot reach:
+    `Screen.areas` leaves them out. Tabs reopened after a crash did not show
+    until the pointer passed over the top bar. Writing a workspace setting
+    back unchanged makes Blender redraw every region of its windows, and
+    changes nothing else: not the file, the scene or the undo history."""
     try:
         manager = bpy.context.window_manager
         for window in (manager.windows if manager is not None else ()):
-            screen = window.screen
-            for area in (screen.areas if screen is not None else ()):
-                if area.type == "TOPBAR":
-                    area.tag_redraw()
-    except (AttributeError, ReferenceError, RuntimeError):
+            workspace = window.workspace
+            if workspace is not None:
+                workspace.use_filter_by_owner = workspace.use_filter_by_owner
+    except (AttributeError, ReferenceError, RuntimeError, TypeError):
         pass
 
 
@@ -3897,7 +3902,7 @@ def _reopen_left_tabs(context):
                         _tabs.append(tab)
             shown.append(tab)
         _sync_manifest()
-        _redraw_topbar()
+        _redraw_every_topbar()
         if shown:
             names = [f"   •  {tab.label}" for tab in shown[:12]]
             if len(shown) > 12:

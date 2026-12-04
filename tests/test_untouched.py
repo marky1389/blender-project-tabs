@@ -184,6 +184,17 @@ browse(then=lambda: (pt._mark_touched(), bpy.data.objects["Cube"].__setitem__("n
 check("a script's change the fingerprint sees still counts", not pt._untouched_since_load())
 del bpy.data.objects["Cube"]["note"]
 
+# --- 4c. redrawing the tab strip from a timer changes nothing --------------------------
+go(tabB); go(tabA)
+steps = len(bpy.context.window_manager.undo_stack.steps) if hasattr(bpy.context.window_manager, "undo_stack") else None
+dirty = bpy.data.is_dirty
+pt._redraw_every_topbar()
+bpy.context.view_layer.update()
+check("redrawing every tab strip leaves the tab untouched and unmodified",
+      pt._untouched_since_load() and bpy.data.is_dirty == dirty)
+if steps is not None:
+    check("and adds no undo step", len(bpy.context.window_manager.undo_stack.steps) == steps)
+
 # --- 5. what the fingerprint costs on a large scene -------------------------------------
 scene = bpy.context.scene
 for i in range(3000):
