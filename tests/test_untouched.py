@@ -23,7 +23,7 @@ def _saved(*_): native_dirty[0] = False
 bpy.app.handlers.load_post.append(_like_the_application); bpy.app.handlers.save_post.append(_saved)
 pt._project_has_edits = lambda: pt._recovered or pt._history_changed or native_dirty[0]
 pt._blender_modified = lambda: native_dirty[0]
-import atexit; atexit.register(lambda: pt._tabs and pt.unregister())
+_load.unregister_at_exit(pt)
 
 def main_loop_pass():
     # What Blender's main loop does between your actions: evaluate the scene.
@@ -147,6 +147,32 @@ tabA.views = None; pt._view_jobs[tabA.tab_id] = Job()
 pt._poll_view_readers()
 check("...but a real change made before it still counts", pt._touched)
 bpy.ops.wm.save_mainfile()
+
+# --- 4b. Project Tabs' own file browser: its window makes Blender evaluate the scene again ---
+def browse(*, then):
+    """Open the add-on's file browser on the tab in front, let `then` happen, and pick a file."""
+    pt._browse_baseline = (pt._load_generation, pt._untouched_since_load())
+    then()
+    pt._forgive_browser_updates()
+go(tabB); go(tabA)
+browse(then=lambda: pt._mark_touched())
+check("scene updates while the file browser was open are no change", pt._untouched_since_load())
+check("and the baseline is used once", pt._browse_baseline is None)
+def real_edit():
+    pt._mark_touched(); bpy.data.objects["Cube"].location.x += 1; bpy.ops.ed.undo_push(message="edit")
+browse(then=real_edit)
+check("an edit made meanwhile still counts", not pt._untouched_since_load())
+go(tabB); go(tabA)
+pt._mark_touched()
+browse(then=lambda: None)
+check("a tab touched before the browser opened stays touched", not pt._untouched_since_load())
+go(tabB); go(tabA)
+pt._browse_baseline = (pt._load_generation - 1, True); pt._mark_touched(); pt._forgive_browser_updates()
+check("nothing is forgiven across a load", not pt._untouched_since_load())
+go(tabB); go(tabA)
+browse(then=lambda: (pt._mark_touched(), bpy.data.objects["Cube"].__setitem__("note", 1)))
+check("a script's change the fingerprint sees still counts", not pt._untouched_since_load())
+del bpy.data.objects["Cube"]["note"]
 
 # --- 5. what the fingerprint costs on a large scene -------------------------------------
 scene = bpy.context.scene

@@ -36,7 +36,7 @@ def _like_the_application(*_):
 def _saved(*_): native_dirty[0] = False
 bpy.app.handlers.load_post.append(_like_the_application); bpy.app.handlers.save_post.append(_saved)
 pt._project_has_edits = lambda: pt._recovered or pt._history_changed or native_dirty[0]
-import atexit; atexit.register(lambda: pt._tabs and pt.unregister())
+_load.unregister_at_exit(pt)
 
 # --- files ---------------------------------------------------------------------------
 def close_project():
@@ -62,6 +62,11 @@ FILES = {
 ROOT = {"film": FILM, "spot": SPOT, "graded": GRADED, "loose": None} if PROJECTS else dict.fromkeys(FILES)
 close_project(); bpy.ops.wm.read_factory_settings(use_empty=False)
 
+def studio_colors():
+    names = {i.identifier for i in bpy.types.ColorManagedInputColorspaceSettings.bl_rna.properties["name"].enum_items}
+    return "AgX Log" not in names
+
+
 def project_root():
     return norm(bpy.data.project.root_path) if PROJECTS and bpy.data.project is not None else None
 def leftovers():
@@ -83,7 +88,6 @@ class Model:
             self.disk_x[k], self.disk_autopack[k] = bpy.data.objects["Cube"].location.x, bpy.data.use_autopack
         close_project(); bpy.ops.wm.read_factory_settings(use_empty=False)
         self.ids, self.closed, self.untitled = {}, [], 0
-        self.color_noticed = set()
         self.has_draft = {}
 
     def key_of(self, tab):
@@ -129,13 +133,12 @@ def verify(m, step, op, notices):
     for k, p in FILES.items():
         check("files on disk change only when saved", sha(p) == m.disk[k], (where, k))
     check("nothing left behind", leftovers() == [], (where, leftovers()))
-    colour = [n for n in notices if "color configuration" in n]
-    other = [n for n in notices if "color configuration" not in n]
-    check("no unexpected warning", other == [], (where, other))
-    if colour:
-        check("color note only for the ACES project's tab", key == "graded", (where, colour))
-        check("and only once", "graded" not in m.color_noticed, where)
-        m.color_noticed.add("graded")
+    check("no warning: every tab comes back as it was left", notices == [], (where, notices))
+    if PROJECTS and key == "graded":
+        check("the ACES project's tab has its project's colors", studio_colors(), where)
+    for root in filter(None, ROOT.values()):
+        meta = os.path.join(root, ".blender_project")
+        check("nothing left inside the projects", not [n for n in os.listdir(meta) if n.startswith("project-tabs-")], where)
 
 def run(seed):
     rng = random.Random(seed)
@@ -173,14 +176,10 @@ def run(seed):
             if target == key:
                 continue
             before = project_root()
-            expect_colour = PROJECTS and target == "graded" and m.unsaved[target] and target not in m.color_noticed
             check("switch", bpy.ops.project_tabs.switch(tab_id=m.ids[target].tab_id) == {"FINISHED"}, where)
             left(m, key)
             if target not in FILES:
                 m.project[target] = before
-            if expect_colour:
-                check("the ACES project's tab, restored, says how to get its colors",
-                      any("color configuration" in n for n in (pt._report_sink or [])), (where, pt._report_sink))
         elif op == "save":
             if key not in FILES:
                 continue
@@ -219,7 +218,6 @@ def run(seed):
             left(m, key, for_new_tab=True)
             check("reopen", bpy.ops.project_tabs.open(filepath=FILES[back]) == {"FINISHED"}, where)
             m.ids[back] = pt._active
-            m.color_noticed.discard(back)          # a new tab
             m.x[back], m.unsaved[back], m.autopack[back] = m.disk_x[back], False, m.disk_autopack[back]
         notices = list(pt._report_sink or [])
         pt._report_sink = None

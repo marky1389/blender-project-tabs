@@ -107,6 +107,8 @@ _tagged = None
 _dialogs = {}
 _answers = []
 _restore_attempts = 0
+# Whether the project in front was untouched when Project Tabs' file browser opened.
+_browse_baseline = None
 # What the last tab load could not do, for the command that asked for it to report,
 # and the tab whose color note it is, if it is one.
 _load_notice = ""
@@ -1068,16 +1070,19 @@ def _restore_draft(tab):
         files = preferences.filepaths
         old_load_ui = files.use_load_ui
         old_preferences_dirty = preferences.is_dirty
+        linked = _link_into_project(tab, draft)
         try:
             files.use_load_ui = False
             preferences.is_dirty = old_preferences_dirty
             result = bpy.ops.wm.recover_auto_save(
-                "EXEC_DEFAULT", filepath=draft, use_scripts=_trusted(tab.path)
+                "EXEC_DEFAULT", filepath=linked[1] if linked else draft, use_scripts=_trusted(tab.path)
             )
         finally:
             preferences_dirty = preferences.is_dirty
             files.use_load_ui = old_load_ui
             preferences.is_dirty = preferences_dirty
+            if linked:
+                _remove_project_link(linked[0])
     else:
         # Recover Auto Save adopts the draft pathname when the
         # original filepath was empty. Startup loads keep it empty.
@@ -1098,13 +1103,19 @@ def _restore_draft(tab):
 
 # ---------------------------------------------------------------------------
 # Blender projects (Blender 5.3 and later). A folder that holds a
-# `.blender_project` folder is a project, and Blender picks the project from
-# the path of each file it reads or saves. Recover Auto Save goes by the path
-# of the working copy, which lies outside every project, so a tab restored
-# that way would come back without its project: no Project menu, no project
-# path variables or asset libraries, until the user saved it.
+# `.blender_project` folder is a project, and Blender picks the project, with
+# its color configuration, from the path of each file it reads or saves.
+# Recover Auto Save goes by the path of the file it reads. Read from this
+# session's folder, outside every project, a tab would come back without its
+# project (no Project menu, path variables or asset libraries) and with
+# Blender's default colors, which Blender would then offer to save over the
+# project's. So a project tab's working copy is read through a second name for
+# it inside the project, and only where that cannot be made is the project
+# reconnected afterwards.
 
 _BLENDER_PROJECT_FOLDER = ".blender_project"
+_PROJECT_LINK_PREFIX = "project-tabs-"
+_PROJECT_LINK_STALE_SECONDS = 3600
 
 
 def _blender_projects_supported():
@@ -1124,6 +1135,54 @@ def _project_root_of(path):
             break
         folder = parent
     return ""
+
+
+def _link_into_project(tab, draft):
+    """A second name for the working copy inside the tab's Blender project, or None.
+
+    A hard link, so nothing is copied, in a private folder of its own inside
+    the project's `.blender_project` folder, removed again right after Blender
+    has read it. None where the project lies on another drive, cannot be
+    written, or the file system has no hard links."""
+    root = _project_root_of(tab.path)
+    if not root:
+        return None
+    meta = os.path.join(root, _BLENDER_PROJECT_FOLDER)
+    _tidy_project_links(meta)
+    try:
+        folder = tempfile.mkdtemp(prefix=_PROJECT_LINK_PREFIX, dir=meta)
+    except OSError:
+        return None
+    link = os.path.join(folder, os.path.basename(draft))
+    try:
+        if not _native_path_fits(link):
+            raise OSError("too long")
+        os.link(draft, link)
+        if not os.path.samestat(os.lstat(link), os.lstat(draft)):
+            raise OSError("not the working copy")
+    except (OSError, NotImplementedError, ValueError):
+        _remove_project_link(folder)
+        return None
+    return folder, link
+
+
+def _remove_project_link(folder):
+    # Only the second name goes; the working copy stays in the session folder.
+    shutil.rmtree(folder, ignore_errors=True)
+
+
+def _tidy_project_links(meta):
+    # A Blender that stopped mid-read leaves its link folder behind.
+    limit = time.time() - _PROJECT_LINK_STALE_SECONDS
+    try:
+        with os.scandir(meta) as entries:
+            stale = [entry.path for entry in entries
+                     if entry.name.startswith(_PROJECT_LINK_PREFIX) and entry.is_dir(follow_symlinks=False)
+                     and entry.stat(follow_symlinks=False).st_mtime < limit]
+    except OSError:
+        return
+    for folder in stale:
+        _remove_project_link(folder)
 
 
 def _active_project_root():
@@ -1199,8 +1258,9 @@ def _note_project_colors(tab):
     _load_notice_tab = tab.tab_id
     _load_notice = (f"{tab.label}'s Blender project uses its own color configuration, which Blender applies "
                     f"only when it opens a file. This tab came back with Blender's default colors, and its "
-                    f"display and view settings may have changed. Save the tab and use File > Revert to see "
-                    f"it with the project's colors, then check those settings.")
+                    f"display and view settings may have changed. Saving it makes Blender ask whether to "
+                    f"overwrite the file with the colors in use now: that keeps your changes. File > Revert "
+                    f"then shows it with the project's colors; check its display and view settings there.")
 
 
 def _clear_load_notice():
@@ -1225,6 +1285,19 @@ def _redraw_topbar():
     area = getattr(bpy.context, "area", None)
     if area and area.type == "TOPBAR":
         area.tag_redraw()
+        return
+    # From a timer or a handler there is no area in context: tabs reopened
+    # after a crash, for one, would not show until the pointer passed over
+    # the top bar. Redraw the top bar of every window instead.
+    try:
+        manager = bpy.context.window_manager
+        for window in (manager.windows if manager is not None else ()):
+            screen = window.screen
+            for area in (screen.areas if screen is not None else ()):
+                if area.type == "TOPBAR":
+                    area.tag_redraw()
+    except (AttributeError, ReferenceError, RuntimeError):
+        pass
 
 
 def _can_suspend():
@@ -2678,6 +2751,20 @@ class PROJECT_TABS_OT_move(Operator):
         return {"FINISHED"}
 
 
+def _forgive_browser_updates():
+    """Scene updates while Project Tabs' file browser was open are no change.
+
+    Opening and closing the browser's window makes Blender evaluate the scene
+    again. Without this, a tab left untouched would count as touched and keep
+    a working copy for nothing. Real changes still show: as an undo step,
+    Blender's modified flag, or a different content signature."""
+    global _browse_baseline, _touched
+    baseline, _browse_baseline = _browse_baseline, None
+    if (baseline == (_load_generation, True) and _touched
+            and not (_history_changed or _blender_modified() or _native_can(-1))):
+        _touched = False
+
+
 class PROJECT_TABS_OT_open(Operator):
     bl_idname = "project_tabs.open"
     bl_label = "Open Project in a Tab"
@@ -2698,14 +2785,21 @@ class PROJECT_TABS_OT_open(Operator):
         return _can_change(context)
 
     def invoke(self, context, _event):
+        global _browse_baseline
         if self.filepath or (self.directory and self.filename):
             return self.execute(context)
         if bpy.data.filepath:
             self.filepath = os.path.dirname(bpy.data.filepath) + os.sep
+        _browse_baseline = (_load_generation, _untouched_since_load())
         context.window_manager.fileselect_add(self)
         return {"RUNNING_MODAL"}
 
+    def cancel(self, _context):
+        global _browse_baseline
+        _browse_baseline = None
+
     def execute(self, _context):
+        _forgive_browser_updates()
         path = self.filepath
         if self.directory and self.filename:
             # The file picker can truncate its combined filepath. The
@@ -4190,8 +4284,12 @@ def unregister():
     # Disabled, updated, or Blender is closing: tabs listed from here on were
     # left in an orderly way, not by a crash.
     _exiting = True
-    bpy.types.UI_MT_button_context_menu.remove(_draw_tab_context_menu)
-    bpy.types.TOPBAR_HT_upper_bar.remove(_draw_topbar)
+    # Blender unloads its own menus when it quits. Should they already be gone,
+    # the rest of this clean-up still has to run.
+    for menu, draw in (("UI_MT_button_context_menu", _draw_tab_context_menu), ("TOPBAR_HT_upper_bar", _draw_topbar)):
+        menu = getattr(bpy.types, menu, None)
+        if menu is not None:
+            menu.remove(draw)
     _unregister_file_drop()
     _unregister_keys()
     if hasattr(bpy.app.handlers, "exit_pre") and _on_exit in bpy.app.handlers.exit_pre:

@@ -37,7 +37,7 @@ def _clear_native(*_): native_dirty[0] = False
 bpy.app.handlers.load_post.append(_clear_native); bpy.app.handlers.save_post.append(_clear_native)
 pt._project_has_edits = lambda: pt._recovered or pt._history_changed or native_dirty[0]
 def touch(): native_dirty[0] = True
-import atexit; atexit.register(lambda: pt._tabs and pt.unregister())
+_load.unregister_at_exit(pt)
 
 pt.register()
 check("starts with one Untitled tab", labels() == ["Untitled"])

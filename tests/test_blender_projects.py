@@ -4,7 +4,7 @@ Blender picks the active project from the path of each file it reads. Recover
 Auto Save reads the tab's working copy, which lies outside every project, so
 without help a tab restored with its unsaved changes comes back with no project.
 """
-import os, sys, tempfile, hashlib
+import os, re, sys, tempfile, hashlib, time
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import bpy
 bpy.ops.wm.read_factory_settings(use_empty=False)
@@ -37,7 +37,7 @@ x = lambda: bpy.data.objects["Cube"].location.x
 def edit(value):
     bpy.data.objects["Cube"].location.x = value
     bpy.ops.ed.undo_push(message=f"x={value}"); native_dirty[0] = True
-import atexit; atexit.register(lambda: pt._tabs and pt.unregister())
+_load.unregister_at_exit(pt)
 
 def project_root():
     project = bpy.data.project
@@ -47,6 +47,10 @@ def studio_colors():
     # The ACES studio configs have no "AgX Log", which Blender's own config has.
     names = {item.identifier for item in bpy.types.ColorManagedInputColorspaceSettings.bl_rna.properties["name"].enum_items}
     return "AgX Log" not in names
+def link_leftovers(root):
+    meta = os.path.join(root, ".blender_project")
+    return [name for name in os.listdir(meta) if name.startswith("project-tabs-")]
+no_link = lambda *_args: None          # as on another drive, or without hard links
 def leftovers():
     folder = pt._draft_directory
     return [name for name in os.listdir(folder) if name.startswith("project-")] if folder and os.path.isdir(folder) else []
@@ -109,6 +113,7 @@ check("without a warning", pt._report_sink == [], pt._report_sink)
 pt._report_sink = None
 check("the project file was not written", sha(SHOT) == h_shot)
 check("no copy is left behind", leftovers() == [], leftovers())
+check("nor anything inside the project", link_leftovers(P) == [], link_leftovers(P))
 check("the tab still counts as unsaved", pt._tab_unsaved(tab_shot) and pt._recovered)
 check("its working copy is still the one listed", tab_shot.draft_path and os.path.isfile(tab_shot.draft_path))
 check("Blender's packing setting is unchanged", bpy.data.use_autopack is False)
@@ -149,11 +154,12 @@ go(tab_out)
 real_fits = pt._native_path_fits
 # Make only the reconnecting copy fail, as a full disk would.
 pt._native_path_fits = lambda path: not path.endswith("Project.blend@") and real_fits(path)
+real_link = pt._link_into_project; pt._link_into_project = no_link
 pt._report_sink = []
 try:
     check("a failed reconnect still opens the tab", go(tab_shot) == {"FINISHED"} and x() == 14.0 and bpy.data.filepath == SHOT)
 finally:
-    pt._native_path_fits = real_fits
+    pt._native_path_fits = real_fits; pt._link_into_project = real_link
 check("the user is told how to reconnect it",
       any("Save the tab to reconnect it" in message for message in pt._report_sink), pt._report_sink)
 pt._report_sink = None
@@ -163,15 +169,39 @@ pt._report_sink = []
 check("the notice is not repeated on the next switch", go(tab_out) == {"FINISHED"} and pt._report_sink == [], pt._report_sink)
 pt._report_sink = None
 
-# --- a project with its own color configuration: Blender reads the working copy
-# with its default colors, so say how to see the project's colors again
+# --- a project with its own color configuration
 go(tab_shot)
 bpy.data.project.ocio_config = "ACES_2_0_STUDIO"
 check("the project now has its own colors", bpy.ops.project.config_save() == {"FINISHED"})
+check("Blender applies them when it opens the file", bpy.ops.wm.revert_mainfile() == {"FINISHED"} and studio_colors())
+scene = bpy.context.scene
+def choices(owner, prop):
+    # Dynamic enums list their items only in the error for a value that is not one of them.
+    try:
+        setattr(owner, prop, "\u0000not a choice")
+    except TypeError as error:
+        return re.findall(r"'([^']+)'", str(error).split(" in ", 1)[-1])
+    return []
+scene.view_settings.view_transform = next(c for c in choices(scene.view_settings, "view_transform")
+                                          if c != scene.view_settings.view_transform)
+chosen = (scene.display_settings.display_device, scene.view_settings.view_transform)
 edit(15.0)
 go(tab_out)
 pt._report_sink = []
 check("restored with unsaved changes", go(tab_shot) == {"FINISHED"} and x() == 15.0 and project_root() == norm(P))
+check("read inside its project: the project's colors at once", studio_colors())
+check("and the display and view chosen there, unchanged",
+      (bpy.context.scene.display_settings.display_device, bpy.context.scene.view_settings.view_transform) == chosen,
+      ((bpy.context.scene.display_settings.display_device, bpy.context.scene.view_settings.view_transform), chosen))
+check("nothing to tell the user", pt._report_sink == [], pt._report_sink)
+check("nothing left inside the project", link_leftovers(P) == [], link_leftovers(P))
+pt._report_sink = None
+
+# --- where no link can be made there (another drive, no hard links): reconnect and say so
+real_link = pt._link_into_project; pt._link_into_project = no_link
+edit(15.5); go(tab_out)
+pt._report_sink = []
+check("restored without a link", go(tab_shot) == {"FINISHED"} and x() == 15.5 and project_root() == norm(P))
 check("Blender read the working copy with its own colors (Blender's limit)", not studio_colors())
 check("the user hears about the colors once", sum("color configuration" in m for m in pt._report_sink) == 1, pt._report_sink)
 edit(16.0); go(tab_out)
@@ -197,6 +227,27 @@ check("closing the front tab opens the next one",
       bpy.ops.project_tabs.close(tab_id=tab_out.tab_id) == {"FINISHED"} and pt._active is tab_shot and x() == 17.0)
 check("and gives that tab's note", sum("color configuration" in m for m in pt._report_sink) == 1, pt._report_sink)
 pt._report_sink = None
+pt._link_into_project = real_link
+
+# --- a project folder that cannot be written: the link cannot be made, the reconnect works
+meta = os.path.join(P, ".blender_project")
+if os.name != "nt" and os.geteuid() != 0:
+    edit(18.0); go(tab_out)
+    os.chmod(meta, 0o555)
+    try:
+        check("a read-only project still restores the tab in its project",
+              go(tab_shot) == {"FINISHED"} and x() == 18.0 and project_root() == norm(P))
+    finally:
+        os.chmod(meta, 0o755)
+    check("and writes nothing there", link_leftovers(P) == [])
+# --- link folders left by a Blender that stopped mid-read are tidied after an hour
+old_folder = os.path.join(meta, "project-tabs-old"); os.mkdir(old_folder)
+os.utime(old_folder, (time.time() - 7200, time.time() - 7200))
+new_folder = os.path.join(meta, "project-tabs-new"); os.mkdir(new_folder)
+pt._tidy_project_links(meta)
+check("a stale link folder is removed, a fresh one (another Blender reading now) is not",
+      not os.path.exists(old_folder) and os.path.isdir(new_folder))
+os.rmdir(new_folder)
 bpy.data.project.ocio_config = "BLENDER"; bpy.ops.project.config_save()
 
 # --- an Untitled tab is left to Blender, which keeps the current project for new files

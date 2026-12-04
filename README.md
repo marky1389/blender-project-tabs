@@ -118,13 +118,16 @@ There is nothing to preload and no cache to manage.
   paths needs one **Save As** before it can move to the background.
 - Blender 5.3 projects (a folder with a `.blender_project` folder) follow the
   tab in front: a tab whose file lies in a project brings that project with
-  it, including when it comes back with unsaved changes. If the project has
-  its own color configuration (ACES or a custom OpenColorIO file), Blender
-  only applies it when it opens a file, and it reads a tab's unsaved changes
-  with its default colors instead; Project Tabs says so the first time. Save
-  the tab and use **File → Revert** to see it with the project's colors. An
-  Untitled tab stays in the project that was active when it was made or last
-  shown, as **File → New** does.
+  it, including when it comes back with unsaved changes, and with the
+  project's color configuration. To get that, Project Tabs reads the tab's
+  working copy through a hard link (a second name, nothing copied) in a
+  private folder inside the project's `.blender_project` folder, removed
+  right after. Where no link can be made there (another drive, a read-only
+  project, no hard links), the project is reconnected after the read, and a
+  project with its own colors (ACES, a custom OpenColorIO file) shows
+  Blender's default colors until the file is opened again; Project Tabs says
+  so the first time. An Untitled tab stays in the project that was active
+  when it was made or last shown, as **File → New** does.
 - **File → External Data → Automatically Pack Resources** stays with each tab.
 - On macOS, **Cmd+Q** goes to macOS before Blender sees it and closes Blender
   the way its window's close button does. Use **Ctrl+Q** or **File → Quit**
@@ -177,9 +180,12 @@ are. Everything else works the same.
 ### 1.7.2
 
 - Blender 5.3 projects: a tab with unsaved changes now comes back in its
-  Blender project, with its path variables, asset libraries and Project menu.
-  Blender's own **Recover → Auto Save** left it without one. A project with
-  its own color configuration gets a one-time note on how to see its colors.
+  Blender project, with its path variables, asset libraries, Project menu and
+  color configuration. Blender's own **Recover → Auto Save** left it without
+  them.
+- Opening a file through Project Tabs' **Open** no longer makes the tab you
+  leave keep a working copy and come back "(Recovered)".
+- Tabs reopened after a crash show in the tab bar at once.
 - **Automatically Pack Resources** no longer turns itself off when a tab with
   unsaved changes comes back.
 - Tests for the Blender 4.2–5.1 code path and a runner for all tests.

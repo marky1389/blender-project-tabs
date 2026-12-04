@@ -27,7 +27,7 @@ bpy.app.handlers.load_post.append(_clear_native); bpy.app.handlers.save_post.app
 pt._project_has_edits = lambda: pt._recovered or pt._history_changed or native_dirty[0]
 def touch(x):
     bpy.data.objects["Cube"].location.x = x; native_dirty[0] = True
-import atexit; atexit.register(lambda: pt._tabs and pt.unregister())
+_load.unregister_at_exit(pt)
 def make(name, x):
     bpy.ops.wm.read_factory_settings(use_empty=False)
     bpy.data.objects["Cube"].location.x = x
@@ -139,19 +139,28 @@ check("excluded folder: untrusted", pt._trusted(B) is False)
 prefs.autoexec_paths.remove(entry); prefs.filepaths.use_scripts_auto_execute = False
 
 # --- saved-view reader runs beside the load and never blocks for long
-stub = _load.fake_blender(d, 'time.sleep(0.4)\nopen(sys.argv[-1], "w").write(\'[{"window": 1, "scene": null, "layer": "x", "views": []}]\')\n')
-bpy.app.binary_path = stub
-t0 = time.monotonic(); job = vs.SavedViewReader(B)
-check("reader returns immediately", time.monotonic() - t0 < 0.2 and job.poll() is None)
-check("reader result arrives without the window pointer", job.poll(wait=3.0) == [{"scene": None, "layer": "x", "views": []}])
-job = vs.SavedViewReader(B); job.close()
-check("closing a running reader is safe", job.poll() == [])
-stub = _load.fake_blender(d, "sys.exit(37)\n")
-bpy.app.binary_path = stub
-job = vs.SavedViewReader(B)
-check("failed reader yields no view", job.poll(wait=3.0) == [])
-bpy.app.binary_path = ""
-check("no Blender binary: no reader, no wait", vs.SavedViewReader(B).poll() == [])
+if _load.builds_as_module():
+    stub = _load.fake_blender(d, 'time.sleep(0.4)\nopen(sys.argv[-1], "w").write(\'[{"window": 1, "scene": null, "layer": "x", "views": []}]\')\n')
+    bpy.app.binary_path = stub
+    t0 = time.monotonic(); job = vs.SavedViewReader(B)
+    check("reader returns immediately", time.monotonic() - t0 < 0.2 and job.poll() is None)
+    check("reader result arrives without the window pointer", job.poll(wait=3.0) == [{"scene": None, "layer": "x", "views": []}])
+    job = vs.SavedViewReader(B); job.close()
+    check("closing a running reader is safe", job.poll() == [])
+    stub = _load.fake_blender(d, "sys.exit(37)\n")
+    bpy.app.binary_path = stub
+    job = vs.SavedViewReader(B)
+    check("failed reader yields no view", job.poll(wait=3.0) == [])
+    bpy.app.binary_path = ""
+    check("no Blender binary: no reader, no wait", vs.SavedViewReader(B).poll() == [])
+else:
+    # A full Blender: the reader starts this very Blender in the background.
+    t0 = time.monotonic(); job = vs.SavedViewReader(B)
+    check("reader returns immediately", time.monotonic() - t0 < 0.5 and job.poll() is None)
+    views = job.poll(wait=90.0)
+    check("a second Blender reads the saved views", isinstance(views, list) and all("window" not in v for v in views), views)
+    job = vs.SavedViewReader(B); job.close()
+    check("closing a running reader is safe", job.poll() == [])
 check("view signature and fallback restore run", isinstance(vs.signature(bpy.context), tuple) and vs.restore(bpy.context, []) is None)
 
 # --- interface code paths, drawn into a recording layout

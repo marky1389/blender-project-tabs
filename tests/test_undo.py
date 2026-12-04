@@ -34,7 +34,7 @@ can_undo = lambda: bpy.ops.project_tabs.undo.poll()
 can_redo = lambda: bpy.ops.project_tabs.redo.poll()
 undo = lambda: bpy.ops.project_tabs.undo()
 redo = lambda: bpy.ops.project_tabs.redo()
-import atexit; atexit.register(lambda: pt._tabs and pt.unregister())
+_load.unregister_at_exit(pt)
 def make(name, value):
     bpy.ops.wm.read_factory_settings(use_empty=False)
     bpy.data.objects["Cube"].location.x = value
@@ -168,8 +168,11 @@ check("closing tabs removes their kept steps", not files(), files())
 # --- registration: operators, shortcuts, preferences
 ids = set()
 if bpy.context.window_manager.keyconfigs.addon is not None:
-    pt._register_keys(); ids = {(i.idname, i.type, i.ctrl, i.shift) for _, i in pt._file_keymap_items}; pt._unregister_keys()
-    check("Ctrl+Z and Ctrl+Shift+Z are bound", ("project_tabs.undo", "Z", True, False) in ids and ("project_tabs.redo", "Z", True, True) in ids)
+    pt._register_keys()
+    ids = {(i.idname, i.type, i.oskey if sys.platform == "darwin" else i.ctrl, i.shift) for _, i in pt._file_keymap_items}
+    pt._unregister_keys()
+    check("Ctrl+Z and Ctrl+Shift+Z are bound (Cmd on macOS)",
+          ("project_tabs.undo", "Z", True, False) in ids and ("project_tabs.redo", "Z", True, True) in ids)
 props = pt.PROJECT_TABS_preferences.bl_rna.properties
 check("preferences expose the two settings", props["undo_steps"].default == 8 and abs(props["undo_seconds"].default - 4.0) < 1e-6)
 pt.unregister()

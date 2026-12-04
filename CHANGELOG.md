@@ -7,18 +7,27 @@ version 1.2.1.
 
 - Blender 5.3 projects: a tab restored from its working copy (switching back
   to a tab with unsaved changes, **Ctrl+Z** across a switch, tabs reopened
-  after a crash) is reconnected to the Blender project its file belongs to.
-  Blender's **Recover Auto Save** picks the project from the path of the file
-  it reads, which for a working copy is outside every project, and so left
-  the tab without its Project menu, path variables and asset libraries until
-  the next save. A copy saved into the session folder and removed again makes
-  Blender pick the project from the tab's own path. If that fails, the switch
-  goes ahead and says that saving the tab reconnects it.
-- A project with its own color configuration (ACES, a custom OpenColorIO
-  file) is only applied by Blender when it opens a file, so a tab restored
-  from its working copy shows Blender's default colors and may have its
-  display and view settings adjusted. The first time this happens to a tab,
-  Project Tabs says so and how to get the project's colors back.
+  after a crash) comes back in the Blender project its file belongs to, with
+  the project's color configuration. Blender's **Recover Auto Save** picks the
+  project, and its colors, from the path of the file it reads, which for a
+  working copy is outside every project: the tab lost its Project menu, path
+  variables and asset libraries, came back with Blender's default colors, and
+  Blender then offered to save its display and view settings over the
+  project's. The working copy is now read through a hard link inside the
+  project's `.blender_project` folder, in a private folder of its own that is
+  removed right after the read; nothing is copied. Where no link can be made
+  there (the project on another drive, read-only, or on a file system without
+  hard links), the project is reconnected after the read instead, and the
+  first time a tab of a project with its own colors comes back that way,
+  Project Tabs says how to get the project's colors back.
+- Opening a file through Project Tabs' own **Open** no longer counts as a
+  change to the tab in front. The file browser's window makes Blender
+  evaluate the scene again, so an untouched tab kept a working copy and came
+  back marked "(Recovered)". Real changes made meanwhile still count.
+- Tabs reopened after a crash show in the tab bar at once, not when the
+  pointer next passes over it.
+- Turning the add-on off finishes its clean-up even where Blender has already
+  unloaded its own menus.
 - **File → External Data → Automatically Pack Resources** is kept with each
   tab. Blender's autosave recovery turned it off whenever a tab with unsaved
   changes came back, so a later save could leave external files unpacked.

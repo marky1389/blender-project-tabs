@@ -27,7 +27,7 @@ x = lambda: bpy.data.objects["Cube"].location.x
 def edit(value):
     bpy.data.objects["Cube"].location.x = value
     bpy.ops.ed.undo_push(message=f"x={value}"); native_dirty[0] = True
-import atexit; atexit.register(lambda: pt._tabs and pt.unregister())
+_load.unregister_at_exit(pt)
 def make(name, value, autopack):
     bpy.ops.wm.read_factory_settings(use_empty=False)
     bpy.data.objects["Cube"].location.x = value

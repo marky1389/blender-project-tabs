@@ -51,6 +51,33 @@ def try_link(make, source, target):
     return True
 
 
+def unregister_at_exit(pt):
+    """Turn the add-on off when this run ends, if nothing else has.
+
+    A full Blender unloads its own menus before Python's exit handlers run, so
+    there is nothing left to take the add-on out of by then."""
+    import atexit
+
+    import bpy
+
+    def cleanup():
+        if pt._tabs and hasattr(bpy.types, "UI_MT_button_context_menu"):
+            pt.unregister()
+    atexit.register(cleanup)
+
+
+def builds_as_module():
+    """Whether this Blender is the Python module (bpy from PyPI), where a script
+    may point Blender's executable path at a stand-in."""
+    import bpy
+
+    try:
+        bpy.app.binary_path = bpy.app.binary_path
+    except AttributeError:
+        return False
+    return True
+
+
 def skip_before(version, reason):
     """End this test run early, successfully, on Blender versions before `version`."""
     import bpy
