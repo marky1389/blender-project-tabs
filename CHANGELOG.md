@@ -27,6 +27,13 @@ version 1.2.1.
   fall back where Windows does not allow symbolic links. A GitHub Actions
   workflow runs every test on Windows, macOS and Linux for Blender 5.3, 5.2 LTS,
   5.1 and 4.2 LTS.
+- `tests/test_outcome_matrix.py` runs long random sequences of edits,
+  switches, saves, Auto Pack toggles, new tabs, closes and reopens across
+  files in Blender projects, outside them and Untitled, and checks every step
+  against a model: the file and content in front, its Blender project, its
+  Auto Pack setting, the tab list, files on disk unchanged unless saved, and
+  nothing left behind in the session folder. It catches both bugs fixed here
+  when run against 1.7.1.
 - Tests: `tests/test_blender_projects.py` (Blender 5.3), `tests/test_file_settings.py`,
   `tests/test_legacy.py` for the Blender 4.2–5.1 code path, and
   `tests/run_all.py`. Runs that do not apply to a Blender version skip
