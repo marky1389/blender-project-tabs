@@ -60,11 +60,11 @@ check("the user is told what will happen", any("changed on disk by another progr
 check("the newer file is not touched", sha(A) == hA)
 r, said = messages(lambda: go(tabA))
 recovery = [t for t in pt._tabs if t.recovery_only]
-check("coming back opens the newer file, with the unsaved state beside it as a Recovery tab",
+check("coming back opens the newer file, with the unsaved state beside it as a Conflict tab",
       r == {"FINISHED"} and bpy.data.filepath == A and x() == 80.0 and len(recovery) == 1
       and os.path.isfile(recovery[0].draft_path) and sha(A) == hA, (labels(), x()))
 editable = pt._active
-check("the Recovery tab still refuses to load as the project", "CANCELLED" in bpy.ops.project_tabs.switch("EXEC_DEFAULT", tab_id=recovery[0].tab_id))
+check("the Conflict tab still refuses to load as the project", "CANCELLED" in bpy.ops.project_tabs.switch("EXEC_DEFAULT", tab_id=recovery[0].tab_id))
 bpy.ops.project_tabs.close(tab_id=recovery[0].tab_id)
 tabA = editable
 
@@ -88,7 +88,7 @@ r, said = messages(lambda: go(tabU))
 check("a removed Untitled copy: the tab closes, nothing is loaded",
       r == {"CANCELLED"} and tabU not in pt._tabs and pt._active is tabC and any("was closed" in m for m in said), (r, said, labels()))
 r, said = messages(lambda: go(tabD))
-check("a replaced copy: never loaded as the project; kept as a Recovery tab, the saved file opens",
+check("a replaced copy: never loaded as the project; kept as a Conflict tab, the saved file opens",
       r == {"FINISHED"} and bpy.data.filepath == D and x() == 90.0 and tabD.recovery_only
       and any("changed outside Project Tabs" in m for m in said), (r, said, labels()))
 bpy.ops.project_tabs.close(tab_id=tabD.tab_id)

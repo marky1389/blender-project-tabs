@@ -44,7 +44,7 @@ bpy.ops.project_tabs.switch(tab_id=tabC.tab_id)
 check("two background tabs unsaved", labels() == ["alpha*", "beta*", "gamma"], labels())
 hB, hC = sha(B), sha(C)
 quits = []
-pt._quit_now = lambda context, declined=(): quits.append((labels(), [t.label for t in declined]))
+pt._quit_now = lambda context, declined=(): quits.append((labels(), [t.label for t in declined])) or {"FINISHED"}
 native_quits = []
 pt._quit_with_blender_prompt = lambda: (native_quits.append(labels()), {"FINISHED"})[1]
 asked = []
@@ -61,8 +61,15 @@ def answer(choice):
 def read_x(p):
     if bpy.data.filepath == p:
         assert not native_dirty[0]; return bpy.data.objects["Cube"].location.x
-    with bpy.data.libraries.load(p) as (src, dst): dst.objects = ["Cube"]
-    x = dst.objects[0].location.x; bpy.data.objects.remove(dst.objects[0]); return x
+    # Reading just the object also appends its mesh and materials. Leaving
+    # them behind is now correctly identified as an unsaved script edit.
+    before = set(bpy.data.user_map())
+    try:
+        with bpy.data.libraries.load(p) as (src, dst):
+            dst.objects = ["Cube"]
+        return dst.objects[0].location.x
+    finally:
+        bpy.data.batch_remove(set(bpy.data.user_map()) - before)
 bpy.ops.project_tabs.quit(); run_timers(pt._continue_review)
 q, front, shown, x = asked[-1]
 check("quit: the first unsaved tab comes forward, unsaved changes and all, and is asked about",
@@ -141,7 +148,9 @@ prefs.autoexec_paths.remove(entry); prefs.filepaths.use_scripts_auto_execute = F
 stub = os.path.join(d, "fake-blender")
 open(stub, "w").write('#!/bin/sh\nsleep 0.4\nfor a; do last="$a"; done\necho \'[{"window": 1, "scene": null, "layer": "x", "views": []}]\' > "$last"\n')
 os.chmod(stub, 0o755)
-bpy.app.binary_path = stub
+# Full Blender makes bpy.app.binary_path read-only. Substitute only the
+# view reader's reference so the real application remains untouched.
+vs.bpy = types.SimpleNamespace(app=types.SimpleNamespace(binary_path=stub))
 t0 = time.monotonic(); job = vs.SavedViewReader(B)
 check("reader returns immediately", time.monotonic() - t0 < 0.2 and job.poll() is None)
 check("reader result arrives without the window pointer", job.poll(wait=3.0) == [{"scene": None, "layer": "x", "views": []}])
@@ -150,8 +159,9 @@ check("closing a running reader is safe", job.poll() == [])
 open(stub, "w").write("#!/bin/sh\nexit 37\n")
 job = vs.SavedViewReader(B)
 check("failed reader yields no view", job.poll(wait=3.0) == [])
-bpy.app.binary_path = ""
+vs.bpy.app.binary_path = ""
 check("no Blender binary: no reader, no wait", vs.SavedViewReader(B).poll() == [])
+vs.bpy = bpy
 check("view signature and fallback restore run", isinstance(vs.signature(bpy.context), tuple) and vs.restore(bpy.context, []) is None)
 
 # --- interface code paths, drawn into a recording layout
@@ -238,7 +248,7 @@ check("Save is the default button, so Enter saves", defaults == [False, False, T
 calls.clear(); pt._draw_dialog(Rec(), pt._Dialog("Saving Paused", ("Something went wrong.",))); validate()
 check("a message has a single OK button", [(c[2].get("text"), c[2].get("cancel_text")) for c in calls if c[0] == "template_popup_confirm"] == [("", "OK")])
 calls.clear(); pt.PROJECT_TABS_preferences.draw(types.SimpleNamespace(layout=Rec()), None); validate()
-check("preferences panel draws, with the two undo settings", any(c[0] == "operator" for c in calls) and [c[1][1] for c in calls if c[0] == "prop"] == ["undo_steps", "undo_seconds"])
+check("preferences panel draws, with timing and two undo settings", any(c[0] == "operator" for c in calls) and [c[1][1] for c in calls if c[0] == "prop"] == ["slide_ms", "undo_steps", "undo_seconds"])
 
 # --- pressing and dragging tabs
 wm = bpy.context.window_manager
@@ -277,6 +287,14 @@ target = pt._tabs[0]
 r = press(target, [ev("MOUSEMOVE", x=103), ev("LEFTMOUSE", "RELEASE", 103)])
 check("click: release without travel switches to that tab", r == {"FINISHED"} and deferred == [target] and order() == base and not pt._grabbing)
 deferred.clear()
+r = press(target, [ev("LEFTMOUSE", "RELEASE", 230)])
+check("a flick with no intermediate motion events reorders without loading",
+      r == {"FINISHED"} and deferred == ["HAND_CLOSED", "restore"] and order()[1] == base[0])
+deferred.clear()
+r = press(target, [ev("LEFTMOUSE", "RELEASE", -30)])
+check("a release-only flick back to the left restores the order",
+      r == {"FINISHED"} and deferred == ["HAND_CLOSED", "restore"] and order() == base)
+deferred.clear()
 r = press(target, [ev("MOUSEMOVE", x=140), ev("MOUSEMOVE", x=95), ev("LEFTMOUSE", "RELEASE", 95)])
 check("click with a wobbly pen still switches", r == {"FINISHED"} and deferred == ["HAND_CLOSED", "restore", target] and order() == base, deferred)
 deferred.clear()
@@ -311,7 +329,7 @@ check("deferred switch reports failures instead of hiding them", asked and asked
 bpy.ops.project_tabs.close(tab_id=ghost.tab_id)
 
 # --- closing Blender's window: nothing is asked from outside Blender, nothing is saved,
-# every unsaved tab is kept and listed so the next start opens it again
+# every unsaved tab is kept for manual use without an automatic restart
 tA, tB = [pt._find(p) for p in (A, B)]
 bpy.ops.project_tabs.switch(tab_id=tA.tab_id); touch(31.0)
 bpy.ops.project_tabs.switch(tab_id=tB.tab_id); touch(32.0)
@@ -326,7 +344,7 @@ pt._on_exit(True)
 listed = json.load(open(os.path.join(pt._draft_directory, pt._MANIFEST_FILE)))
 check("closing the window writes no project file and keeps every unsaved tab's copy",
       (sha(A), sha(B), sha(C)) == hashes and all(os.path.isfile(t_.draft_path) for t_ in (tA, tB, tU)))
-check("...and lists them to reopen next time, marked as an orderly close",
+check("...and marks them as manual copies from an orderly close",
       sorted(e["path"] for e in listed["tabs"]) == sorted(["", A, B]) and listed["closed"] is True, listed)
 pt._exiting = False
 for t_ in list(pt._tabs):

@@ -16,7 +16,29 @@ _REGION_FIELDS = (
     "view_location", "view_rotation", "view_distance", "view_perspective",
     "view_camera_zoom", "view_camera_offset",
 )
-_SPACE_DEFAULTS = {"clip_start": 0.01, "clip_end": 1000.0, "lens": 50.0}
+_OPTIONAL_REGION = {"view_camera_roll": 0.0, "use_view_flip_x": False}
+_SPACE_DEFAULTS = {
+    "clip_start": 0.01, "clip_end": 1000.0, "lens": 50.0, "show_gizmo": True,
+    "use_render_border": False, "render_border_min_x": 0.0, "render_border_min_y": 0.0,
+    "render_border_max_x": 1.0, "render_border_max_y": 1.0,
+}
+# Only viewport properties belong here. Never assign the scene's render
+# settings or a project-wide material while restoring an editor.
+_DISPLAY = {
+    "overlay": (
+        "show_overlays", "show_floor", "show_ortho_grid", "show_axis_x", "show_axis_y",
+        "show_axis_z", "show_cursor", "show_text", "show_stats", "show_outline_selected",
+        "show_relationship_lines", "show_extras", "show_bones", "show_wireframes",
+        "show_face_orientation", "show_camera_guides", "show_camera_passepartout",
+    ),
+    "shading": (
+        "type", "light", "color_type", "wireframe_color_type", "show_backface_culling",
+        "single_color", "background_type", "background_color", "object_outline_color",
+        "show_xray", "xray_alpha", "show_xray_wireframe", "xray_alpha_wireframe",
+        "show_cavity", "show_shadows", "use_scene_world", "use_scene_lights",
+    ),
+}
+_EDITORS = {"IMAGE_EDITOR": ("image", "images"), "TEXT_EDITOR": ("text", "texts")}
 
 
 def _id_key(data):
@@ -25,9 +47,18 @@ def _id_key(data):
     return data.name, data.library.filepath if data.library else None
 
 
-def _areas(window):
-    return sorted((area for area in window.screen.areas if area.type == "VIEW_3D"),
+def _areas(screen):
+    return sorted((area for area in screen.areas if area.type == "VIEW_3D"),
                   key=lambda area: (-area.y, area.x))
+
+
+def _spaces(screen, types):
+    # Changing an area's editor type leaves the previous space in its stack.
+    # That space is still shared across load_ui=False file loads.
+    for area in sorted(screen.areas, key=lambda a: (-a.y, a.x)):
+        for space in area.spaces:
+            if space.type in types:
+                yield area, space
 
 
 def _regions(space):
@@ -39,9 +70,86 @@ def _region_values(region):
     for name in _REGION_FIELDS:
         value = getattr(region, name)
         values[name] = value if isinstance(value, (float, str)) else tuple(value)
+    for name in _OPTIONAL_REGION:
+        if hasattr(region, name):
+            values[name] = getattr(region, name)
     if region.use_clip_planes:
         values["clip_planes"] = tuple(tuple(plane) for plane in region.clip_planes)
     return values
+
+
+def _display_values(space):
+    for group, names in _DISPLAY.items():
+        settings = getattr(space, group)
+        for name in names:
+            # Older Blender releases expose an invalid wire color enum for
+            # some dormant workspaces, even in factory startup files.
+            if name == "wireframe_color_type" and bpy.app.version < (5, 0, 0):
+                continue
+            value = getattr(settings, name, None)
+            if value is not None:
+                yield group, name, value if isinstance(value, (bool, str, float)) else tuple(value)
+
+
+def _restore_display(space, view):
+    for group, name, current in _display_values(space):
+        target = getattr(space, group)
+        value = view.get(group, {}).get(name)
+        if value is None:
+            prop = target.bl_rna.properties[name]
+            if group == "overlay":
+                # Legacy RNA lists all flags as False even when startup
+                # enables them. A blank tab should still show the grid.
+                value = name not in {"show_stats", "show_axis_z", "show_wireframes", "show_face_orientation"}
+            else:
+                value = tuple(prop.default_array) if isinstance(current, tuple) else prop.default
+        if current != value:
+            try:
+                setattr(target, name, value)
+            except (TypeError, ValueError, RuntimeError):
+                # A shading mode may be unavailable with a different engine.
+                # This must not prevent restoring the rest of the tab.
+                if group == "shading" and name == "type":
+                    target.type = "SOLID"
+
+
+def _editor_values(screen):
+    result = {}
+    for area, space in _spaces(screen, _EDITORS):
+        field, _ = _EDITORS[space.type]
+        item = {"area": area.as_pointer(), "data": _id_key(getattr(space, field))}
+        if field == "image":
+            item["pin"] = space.use_image_pin
+        else:
+            item["top"] = space.top
+        result.setdefault(space.type, []).append(item)
+    return result
+
+
+def _restore_editors(screen, saved, live):
+    # Resolve keys only in the newly loaded Main. No pointers, text contents
+    # or image pixels from a departing file may be reused here.
+    offsets = {}
+    for area, space in _spaces(screen, _EDITORS):
+        kind = space.type
+        index = offsets.get(kind, 0)
+        offsets[kind] = index + 1
+        items = saved.get(kind, ())
+        item = items[index] if index < len(items) else {}
+        if live:
+            item = next((i for i in items if i["area"] == area.as_pointer()), {})
+        field, collection = _EDITORS[kind]
+        key = item.get("data")
+        data = getattr(bpy.data, collection).get(tuple(key)) if key else None
+        if field == "text" and space.use_live_edit:
+            # Live Edit is never trusted across a file boundary.
+            space.use_live_edit = False
+        if getattr(space, field) != data:
+            setattr(space, field, data)
+        if field == "image":
+            space.use_image_pin = bool(data and item.get("pin"))
+        elif data is not None:
+            space.top = item.get("top", 0)
 
 
 def _local_objects(context, window, area, space):
@@ -100,32 +208,61 @@ def _restore_local_collections(context, window, area, space, states):
                     bpy.ops.object.hide_collection("EXEC_DEFAULT", False, collection_index=index, toggle=True)
 
 
+def _screen_views(context, screen, window=None):
+    views = []
+    for area, space in _spaces(screen, {"VIEW_3D"}):
+        view = {
+            "area": area.as_pointer(),
+            "hidden": space != area.spaces.active,
+            "regions": [_region_values(region) for region in _regions(space) if region is not None],
+            "camera": _id_key(space.camera) if space.use_local_camera else None,
+            "lock_camera": space.lock_camera,
+            "lock_object": _id_key(space.lock_object),
+            "lock_bone": space.lock_bone,
+            "lock_cursor": space.lock_cursor,
+            "settings": {name: getattr(space, name) for name in _SPACE_DEFAULTS},
+            "visibility": {name: getattr(space, name) for name in _visibility_fields(space)},
+        }
+        for group, name, value in _display_values(space):
+            view.setdefault(group, {})[name] = value
+        if window is not None and not view["hidden"]:
+            # Only a visible screen has a valid context for isolation operators.
+            view["local_collections"] = _local_collections(context, window, area, space)
+            view["local_objects"] = _local_objects(context, window, area, space)
+        views.append(view)
+    return views
+
+
+def _other_screens(windows):
+    visible = {window.screen for window in windows}
+    return (screen for screen in bpy.data.screens
+            if screen not in visible and not screen.is_temporary and screen.library is None)
+
+
 def capture(context):
+    """Snapshot plain values only. A file load invalidates Blender's RNA objects."""
     states = []
     for window in context.window_manager.windows:
-        if window.parent is not None or window.screen is None:
+        if window.screen is None or window.screen.is_temporary:
             continue
-        views = []
-        for area in _areas(window):
-            space = area.spaces.active
-            views.append({
-                "regions": [_region_values(region) for region in _regions(space) if region is not None],
-                "camera": _id_key(space.camera) if space.use_local_camera else None,
-                "lock_camera": space.lock_camera,
-                "lock_object": _id_key(space.lock_object),
-                "lock_bone": space.lock_bone,
-                "lock_cursor": space.lock_cursor,
-                "settings": {name: getattr(space, name) for name in _SPACE_DEFAULTS},
-                "visibility": {name: getattr(space, name) for name in _visibility_fields(space)},
-                "local_collections": _local_collections(context, window, area, space),
-                "local_objects": _local_objects(context, window, area, space),
-            })
         states.append({
             "window": window.as_pointer(),
+            "screen": window.screen.name,
             "scene": _id_key(window.scene),
             "layer": window.view_layer.name,
-            "views": views,
+            "views": _screen_views(context, window.screen, window),
         })
+    if states:
+        # load_ui=False also retains screens on the other workspace tabs.
+        # Leaving these out made their views follow whichever file was last open.
+        states[0]["other_screens"] = {
+            screen.name: _screen_views(context, screen)
+            for screen in _other_screens(context.window_manager.windows)
+        }
+        states[0]["editors"] = {
+            screen.name: _editor_values(screen) for screen in bpy.data.screens
+            if not screen.is_temporary and screen.library is None
+        }
     return states
 
 
@@ -233,22 +370,40 @@ def signature(context):
     """A cheap fingerprint of every 3D view, to tell if the user has navigated."""
     values = []
     for window in context.window_manager.windows:
-        if window.parent is not None or window.screen is None:
+        if window.screen is None or window.screen.is_temporary:
             continue
-        for area in _areas(window):
-            for region in _regions(area.spaces.active):
+        values.append((window.as_pointer(), window.screen.as_pointer(), _id_key(window.scene),
+                       window.view_layer.name, _id_key(window.scene.camera)))
+    for screen in bpy.data.screens:
+        if screen.is_temporary or screen.library is not None:
+            continue
+        for area, editor in _spaces(screen, _EDITORS):
+            field, _ = _EDITORS[editor.type]
+            values.append((area.as_pointer(), editor.type, _id_key(getattr(editor, field)),
+                           editor.use_image_pin if field == "image" else editor.top))
+        for area, space in _spaces(screen, {"VIEW_3D"}):
+            values.append((area.as_pointer(), area.type, _id_key(space.camera), space.use_local_camera,
+                           space.lock_camera, _id_key(space.lock_object), space.lock_bone,
+                           space.lock_cursor, bool(space.local_view), space.use_local_collections,
+                           tuple(getattr(space, name) for name in _SPACE_DEFAULTS),
+                           tuple(value for _, _, value in _display_values(space)),
+                           tuple(getattr(space, name) for name in _visibility_fields(space))))
+            for region in _regions(space):
                 if region is not None:
                     values.append((
                         tuple(round(value, 4) for value in region.view_location),
                         tuple(round(value, 4) for value in region.view_rotation),
                         round(region.view_distance, 4), region.view_perspective,
+                        region.view_camera_zoom, tuple(region.view_camera_offset),
+                        tuple(getattr(region, name, None) for name in _OPTIONAL_REGION),
+                        region.use_clip_planes,
                     ))
     return tuple(values)
 
 
 def _visibility_fields(space):
     return (prop.identifier for prop in space.bl_rna.properties
-            if prop.identifier.startswith("show_object_viewport_"))
+            if prop.identifier.startswith(("show_object_viewport_", "show_object_select_")))
 
 
 def _restore_local_view(context, window, area, space, members):
@@ -287,14 +442,14 @@ def _select(layer, selection):
             obj.select_set(selected, view_layer=layer)
 
 
-def _restore_area(context, window, area, view):
-    space = area.spaces.active
+def _restore_area(context, window, area, space, view, visible=True):
     space.lock_camera = False
     visibility = view.get("visibility", {})
     fields = tuple(_visibility_fields(space))
     local = view.get("local_objects", ())
     try:
         settings = view.get("settings", {})
+        _restore_display(space, view)
         for name, default in _SPACE_DEFAULTS.items():
             value = settings.get(name, default)
             if getattr(space, name) != value:
@@ -304,13 +459,14 @@ def _restore_area(context, window, area, view):
             value = True if isolating else visibility.get(name, True)
             if getattr(space, name) != value:
                 setattr(space, name, value)
-        _restore_local_view(context, window, area, space, ())
-        _restore_local_collections(context, window, area, space, view.get("local_collections"))
-        _restore_view_geometry(context, window, area, space, view)
+        if visible:
+            _restore_local_view(context, window, area, space, ())
+            _restore_local_collections(context, window, area, space, view.get("local_collections"))
+        _restore_view_geometry(context, window, area, space, view, frame=visible)
         # Blender remembers the pre-isolation view when entering Local View.
         # Seed it with this project so exiting isolation cannot jump to the
         # departing project's view.
-        if local:
+        if visible and local:
             _restore_local_view(context, window, area, space, local)
             _restore_view_geometry(context, window, area, space, view)
     finally:
@@ -322,12 +478,17 @@ def _restore_area(context, window, area, view):
         area.tag_redraw()
 
 
-def _restore_view_geometry(context, window, area, space, view):
+def _restore_view_geometry(context, window, area, space, view, *, frame=True):
     camera = _scene_object(window.scene, view.get("camera"))
     use_local = camera is not None and camera.type == "CAMERA"
-    space.use_local_camera = use_local
     camera = camera if use_local else window.scene.camera
-    space.camera = camera
+    # Assigning space.camera in scene-camera mode changes scene.camera too.
+    # Bind only through local mode, including on offscreen workspace screens.
+    if space.camera != camera:
+        space.use_local_camera = True
+        space.camera = camera
+    if space.use_local_camera != use_local:
+        space.use_local_camera = use_local
     locked = _scene_object(window.scene, view.get("lock_object"))
     space.lock_object = locked
     space.lock_bone = view.get("lock_bone", "") if locked is not None else ""
@@ -342,9 +503,14 @@ def _restore_view_geometry(context, window, area, space, view):
         if region is None:
             continue
         keep_axis = region.lock_rotation and len(views) < len(regions)
+        for name, default in _OPTIONAL_REGION.items():
+            if hasattr(region, name):
+                setattr(region, name, default)
         if views:
             saved = views[min(index, len(views) - 1)]
             for name, value in saved.items():
+                if name in _OPTIONAL_REGION and not hasattr(region, name):
+                    continue
                 if keep_axis and name in {"view_rotation", "view_perspective"}:
                     continue
                 if name == "view_perspective" and value == "CAMERA" and camera is None:
@@ -360,25 +526,51 @@ def _restore_view_geometry(context, window, area, space, view):
             region.view_camera_zoom = 0.0
             region.view_camera_offset = (0.0, 0.0)
             region.use_clip_planes = False
-    if not views:
+    if frame and not views:
         window_regions = [region for region in area.regions if region.type == "WINDOW"]
         if window_regions:
             with context.temp_override(window=window, area=area, region=window_regions[-1]):
                 if bpy.ops.view3d.view_all.poll():
-                    bpy.ops.view3d.view_all(center=False)
+                    # No navigation animation should outlive the placeholder.
+                    bpy.ops.view3d.view_all("EXEC_DEFAULT", center=False)
 
 
 def _scene_object(scene, key):
     if key is None:
         return None
     obj = bpy.data.objects.get(tuple(key))
-    return obj if obj is not None and obj in scene.objects.values() else None
+    if obj is not None and (scene.objects.get(obj.name) == obj or
+                            any(item == obj for item in scene.objects)):
+        return obj
+    return None
+
+
+def _restore_screen(context, window, screen, views, *, visible, live):
+    # Live pointers survive the add-on's load_ui=False switches, but never
+    # compare pointers read by another process. Use visual order as fallback.
+    by_area = {view.get("area"): view for view in views} if live else {}
+    groups = {hidden: [v for v in views if bool(v.get("hidden")) == hidden] for hidden in (False, True)}
+    indices = {False: 0, True: 0}
+    for area, space in _spaces(screen, {"VIEW_3D"}):
+        hidden = space != area.spaces.active
+        view = by_area.get(area.as_pointer())
+        if view is None:
+            # A user may have switched the file's only viewport to another
+            # editor. Its saved geometry still belongs to that stacked view.
+            entries = groups[hidden] or views
+            view = entries[min(indices[hidden], len(entries) - 1)] if entries else {}
+        indices[hidden] += 1
+        _restore_area(context, window, area, space, view, visible=visible and not hidden)
 
 
 def restore(context, states):
     windows = [window for window in context.window_manager.windows
-               if window.parent is None and window.screen is not None]
+               if window.screen is not None and not window.screen.is_temporary]
+    if not windows:
+        return
     by_window = {state.get("window"): state for state in states if "window" in state}
+    by_screen = dict(states[0].get("other_screens", {})) if states else {}
+    by_screen.update((state["screen"], state["views"]) for state in states if "screen" in state)
     for index, window in enumerate(windows):
         state = by_window.get(window.as_pointer())
         if state is None:
@@ -391,10 +583,17 @@ def restore(context, states):
         layer = window.scene.view_layers.get(state.get("layer", ""))
         if layer is not None and layer != window.view_layer:
             window.view_layer = layer
-        views = state.get("views", ())
-        for area_index, area in enumerate(_areas(window)):
-            view = views[min(area_index, len(views) - 1)] if views else {}
-            _restore_area(context, window, area, view)
+        # A file saved with Layout in front can be opened while Modeling is
+        # visible. The helper has no local pointers but still has both screens.
+        views = by_screen.get(window.screen.name, state.get("views", ()))
+        _restore_screen(context, window, window.screen, views, visible=True, live=bool(by_window))
+    for screen in _other_screens(context.window_manager.windows):
+        _restore_screen(context, windows[0], screen, by_screen.get(screen.name, ()),
+                        visible=False, live=bool(by_window))
+    editors = states[0].get("editors", {}) if states else {}
+    for screen in bpy.data.screens:
+        if not screen.is_temporary and screen.library is None:
+            _restore_editors(screen, editors.get(screen.name, {}), live=bool(by_window))
 
 
 def _write_saved():

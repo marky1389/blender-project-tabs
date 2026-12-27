@@ -170,6 +170,6 @@ if bpy.context.window_manager.keyconfigs.addon is not None:
     pt._register_keys(); ids = {(i.idname, i.type, i.ctrl, i.shift) for _, i in pt._file_keymap_items}; pt._unregister_keys()
     check("Ctrl+Z and Ctrl+Shift+Z are bound", ("project_tabs.undo", "Z", True, False) in ids and ("project_tabs.redo", "Z", True, True) in ids)
 props = pt.PROJECT_TABS_preferences.bl_rna.properties
-check("preferences expose the two settings", props["undo_steps"].default == 8 and abs(props["undo_seconds"].default - 4.0) < 1e-6)
+check("preferences expose the two settings", props["undo_steps"].default == 8 and abs(props["undo_seconds"].default - 0.20) < 1e-6)
 pt.unregister()
 print(f"\n{len(passed)} checks passed")

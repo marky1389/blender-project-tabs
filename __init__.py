@@ -26,7 +26,7 @@ from bpy.app.handlers import persistent
 from bpy.props import BoolProperty, EnumProperty, FloatProperty, IntProperty, StringProperty
 from bpy.types import AddonPreferences, Menu, Operator
 
-from . import _view_state
+from . import _tab_motion, _view_state
 
 
 _tab_numbers = _counter(1)
@@ -42,10 +42,18 @@ class Project:
     draft_dirty: bool = False
     draft_orphans: frozenset[tuple[str, str]] = frozenset()
     recovery_only: bool = False
-    # Set while quitting when the user answered Don't Save. The working copy
-    # stays in the recovery folder, but the tab is not brought back.
+    # A confirmed close or Don't Save removes this tab from crash recovery.
     declined: bool = False
     views: list | None = None
+    # A draft written before the first view arrives contains temporary
+    # framing. Only the original, unchanged source knows the saved camera.
+    pending_view: tuple | None = None
+    # File > External Data > Automatically Pack Resources as the tab was left.
+    # Blender's autosave recovery drops this setting.
+    autopack: bool | None = None
+    # A new file starts in the current Blender project. Pin that choice
+    # until Save As gives Blender a real path to derive the project from.
+    untitled_root: str = ""
     undo_states: list = field(default_factory=list)
     redo_states: list = field(default_factory=list)
     tab_id: str = field(default_factory=lambda: uuid4().hex)
@@ -59,7 +67,7 @@ class Project:
     @property
     def label(self):
         label = self.nickname or self.file_label
-        return f"Recovery · {label}" if self.recovery_only else label
+        return f"Conflict · {label}" if self.recovery_only else label
 
 
 _tabs = []
@@ -77,6 +85,9 @@ _report_sink = None
 _pressed_tab = ""
 _grabbing = False
 _drag = None
+_motion = None
+_strip_anchor = None
+_SLIDE_MS = 140
 _strip_flip = 0
 _strip_window = (0, 0)
 _strip_items = []
@@ -92,7 +103,9 @@ _path_limit = None
 _id_collections = None
 _SESSION_KEY = "_project_tabs_session"
 _UNDO_STEPS = 8
-_UNDO_SECONDS = 4.0
+# Keep the most recent undo even on slow storage. Budget the remaining
+# steps against the whole save phase, including the mandatory live snapshot.
+_UNDO_SECONDS = 0.20
 _DRAFT_RETENTION_DAYS = 30
 _file_keymap_items = []
 _file_menu_hooks = []
@@ -104,6 +117,14 @@ _tagged = None
 _dialogs = {}
 _answers = []
 _restore_attempts = 0
+# Whether the project in front was untouched when Project Tabs' file browser opened.
+_browse_baseline = None
+# What the last tab load could not do, for the command that asked for it to report,
+# and the tab whose color note it is, if it is one.
+_load_notice = ""
+_load_notice_tab = ""
+# Tabs already told that their Blender project's colors apply on the next open.
+_color_notices = set()
 
 
 def _project_path(path):
@@ -479,7 +500,7 @@ def _release_lock(descriptor):
 
 def _session_directory():
     """This session's private folder, created again if something removed it."""
-    global _draft_directory, _session_lock
+    global _draft_directory, _session_lock, _manifest_written
     if not _draft_directory or not os.path.isdir(_draft_directory):
         root = _draft_root()
         directory = tempfile.mkdtemp(prefix="session-", dir=root)
@@ -507,6 +528,7 @@ def _session_directory():
             pass
         _sync_directory(root)
         _draft_directory = directory
+        _manifest_written = None
     return _draft_directory
 
 
@@ -576,7 +598,9 @@ def _write_working_copy(tab, prefix, durable=True, verified=False):
                     orphans.append(data)
                     retained.add((collection, data.name))
         retained = frozenset(retained)
-        if tab.path:
+        # Save Copy omits unsaved paint buffers. Native autosave includes them
+        # even for Untitled, which we reopen as startup data to retain a blank path.
+        if tab.path or _images_have_edits():
             draft, signature = _write_native_autosave(tab, prefix, durable)
         else:
             draft, signature = _write_untitled_copy(prefix, durable)
@@ -591,7 +615,7 @@ def _snapshot_active(*, dirty=None, keep_previous=False, stale_ok=False):
     """Make the live project the tab's working copy.
 
     `stale_ok` writes it even when the project file changed on disk. The copy
-    is then only ever opened as a Recovery tab, never over the newer file."""
+    is then only ever opened as a Conflict tab, never over the newer file."""
     tab = _active
     if dirty is None:
         dirty = _active_unsaved()
@@ -603,6 +627,10 @@ def _snapshot_active(*, dirty=None, keep_previous=False, stale_ok=False):
         _check_original(tab)
     previous = tab.draft_path, tab.draft_stamp, tab.draft_dirty, tab.draft_orphans
     tab.draft_path, tab.draft_stamp = draft, signature
+    if not tab.path:
+        tab.untitled_root = _active_project_root()
+    previous_pack = tab.autopack
+    tab.autopack = bpy.data.use_autopack
     tab.draft_dirty = dirty
     tab.draft_orphans = retained
     # The list of unsaved tabs on disk names the new copy before the old one
@@ -614,6 +642,7 @@ def _snapshot_active(*, dirty=None, keep_previous=False, stale_ok=False):
         # copy also stays available for manual recovery, and the live project
         # remains open because its transition has not begun.
         tab.draft_path, tab.draft_stamp, tab.draft_dirty, tab.draft_orphans = previous
+        tab.autopack = previous_pack
         raise
     if previous[0] and previous[0] != draft and not keep_previous:
         _remove_if_unchanged(previous[0], previous[1])
@@ -688,9 +717,8 @@ def _clear_draft(tab, *, preserve=False):
 
 # ---------------------------------------------------------------------------
 # The list of unsaved tabs on disk. Each session folder holds one, naming the
-# working copies that hold unsaved work. When Blender ends without being asked
-# about every tab (its window closed, a crash, Cmd+Q on macOS), the next
-# Blender to start reads it and opens those tabs again.
+# working copies that hold unsaved work. Only an interrupted session should
+# reopen. Orderly shutdown preserves unreviewed copies for manual use.
 
 
 def _manifest_entries():
@@ -712,15 +740,46 @@ def _manifest_entries():
             "path": tab.path,
             "nickname": tab.nickname,
             "draft": os.path.basename(tab.draft_path),
+            "autopack": tab.autopack,
+            "untitled_root": tab.untitled_root if not tab.path else "",
+            "draft_orphans": sorted(tab.draft_orphans),
+            "draft_ino": tab.draft_stamp[1],
+            "draft_ctime_ns": tab.draft_stamp[4],
             "draft_size": tab.draft_stamp[2],
             "draft_mtime_ns": tab.draft_stamp[3],
             # How the project file looked when this tab last read it.
+            "file_ino": tab.file_stamp[1] if tab.file_stamp else None,
+            "file_ctime_ns": tab.file_stamp[4] if tab.file_stamp else None,
             "file_size": tab.file_stamp[2] if tab.file_stamp else None,
             "file_mtime_ns": tab.file_stamp[3] if tab.file_stamp else None,
             "recovery": tab.recovery_only,
-            "front": tab is _active,
         })
     return entries
+
+
+def _write_manifest(folder, content):
+    """Durably replace this list, or retire it if it has no entries."""
+    path = os.path.join(folder, _MANIFEST_FILE)
+    if content is None:
+        try:
+            os.unlink(path)
+        except FileNotFoundError:
+            return
+    else:
+        fd, pending = tempfile.mkstemp(prefix="tabs-", suffix=".part", dir=folder)
+        try:
+            with os.fdopen(fd, "w", encoding="utf-8") as stream:
+                stream.write(content)
+                stream.flush()
+                _fsync(stream.fileno())
+            os.replace(pending, path)
+        except BaseException:
+            try:
+                os.unlink(pending)
+            except OSError:
+                pass
+            raise
+    _sync_directory(folder)
 
 
 def _sync_manifest(*, required=False):
@@ -728,43 +787,45 @@ def _sync_manifest(*, required=False):
     global _manifest_written
     if not _draft_directory or not _can_suspend():
         return True
+    # The tab in front does not affect restoration. Omitting it avoids a
+    # durable rewrite on every switch between otherwise unchanged drafts.
     entries = _manifest_entries()
     # "closed" tells the next start whether Blender ended normally or crashed.
     content = json.dumps({"format": 1, "pid": os.getpid(), "closed": _exiting, "tabs": entries},
                          sort_keys=True, indent=1)
-    if content == _manifest_written:
-        return True
     path = os.path.join(_draft_directory, _MANIFEST_FILE)
+    if content == _manifest_written and (not entries or os.path.isfile(path)):
+        return True
     try:
-        if not entries:
-            try:
-                os.unlink(path)
-            except FileNotFoundError:
-                pass
-        else:
-            fd, pending = tempfile.mkstemp(prefix="tabs-", suffix=".part", dir=_draft_directory)
-            try:
-                with os.fdopen(fd, "w", encoding="utf-8") as stream:
-                    stream.write(content)
-                    stream.flush()
-                    _fsync(stream.fileno())
-                os.replace(pending, path)
-            except BaseException:
-                try:
-                    os.unlink(pending)
-                except OSError:
-                    pass
-                raise
-            _sync_directory(_draft_directory)
+        _write_manifest(_draft_directory, content if entries else None)
         _manifest_written = content
         return True
     except OSError as error:
+        # A rename may have succeeded even if the parent directory flush failed.
+        _manifest_written = None
         # The working copies themselves are safe; only reopening them after a
         # crash depends on this list.
         print(f"Project Tabs could not update its list of unsaved tabs: {error}")
         if required:
             raise OSError("Could not update the list of unsaved tabs. The previous recovery copies were kept.") from error
         return False
+
+
+def _finish_manifest():
+    """Disarm automatic recovery even if replacing tabs.json failed on exit."""
+    if _sync_manifest() or not _draft_directory:
+        return
+    # Disk full may prevent writing a new file. A rename within this folder
+    # avoids allocating a new file, keeps the list available for inspection
+    # and takes it out of discovery. Never remove working copies here.
+    try:
+        os.rename(os.path.join(_draft_directory, _MANIFEST_FILE),
+                  os.path.join(_draft_directory, f"closed-{uuid4().hex}.json"))
+        _sync_directory(_draft_directory)
+    except FileNotFoundError:
+        pass
+    except OSError as error:
+        print(f"Project Tabs could not mark its session closed: {error}")
 
 
 # ---------------------------------------------------------------------------
@@ -775,7 +836,7 @@ def _sync_manifest(*, required=False):
 # those copies one by one, and Ctrl+Shift+Z walks forward again.
 
 
-def _undo_setting(name, fallback):
+def _addon_setting(name, fallback):
     try:
         addon = bpy.context.preferences.addons.get(__package__)
         return getattr(addon.preferences, name, fallback) if addon is not None else fallback
@@ -784,7 +845,7 @@ def _undo_setting(name, fallback):
 
 
 def _undo_limit():
-    return int(_undo_setting("undo_steps", _UNDO_STEPS)) if _can_suspend() else 0
+    return int(_addon_setting("undo_steps", _UNDO_STEPS)) if _can_suspend() else 0
 
 
 def _discard_states(states):
@@ -839,20 +900,27 @@ def _capture_undo_states(tab, base=None):
         if base is not None:
             _discard_states([base])
         return 0
-    budget = float(_undo_setting("undo_seconds", _UNDO_SECONDS))
+    budget = float(_addon_setting("undo_seconds", _UNDO_SECONDS))
     prefix = _draft_prefix(tab) + "undo-"
     captured = []
     rewound = 0
     changed = _history_changed
-    started = time.monotonic()
+    # Each additional step costs both the native undo and a full file write.
+    # A slow project must not incur a separate multi-second history budget
+    # after its safety copy. Never interrupt an in-flight save.
+    deadline = time.monotonic() + max(0.0, budget - _last_copy_seconds)
+    estimate = 0.0
     _walking = True
     try:
         # Every step costs one more save of the project, so heavy projects
         # keep fewer steps instead of making the switch slow. The latest
         # step is always kept: undoing the last change is the common case.
-        while (len(captured) < limit
-               and (not captured or time.monotonic() - started + _last_copy_seconds <= budget)
-               and _native_step(-1)):
+        while len(captured) < limit:
+            started = time.monotonic()
+            if captured and started + estimate > deadline:
+                break
+            if not _native_step(-1):
+                break
             rewound += 1
             if (base is not None and not _native_can(-1) and not _history_may_be_trimmed(rewound)
                     and _file_stamp(base[0], follow_symlinks=False) == base[1]):
@@ -860,6 +928,7 @@ def _capture_undo_states(tab, base=None):
                 base = None
             else:
                 captured.append(_write_working_copy(tab, prefix, durable=False, verified=True))
+            estimate = max(estimate, time.monotonic() - started)
     except (OSError, RuntimeError) as error:
         print(f"Project Tabs stopped keeping undo steps for {tab.label}: {error}")
     finally:
@@ -867,7 +936,7 @@ def _capture_undo_states(tab, base=None):
         _history_changed = changed
     if base is not None:
         _discard_states([base])
-    if _native_can(-1) or _history_may_be_trimmed(rewound):
+    if len(captured) != rewound or _native_can(-1) or _history_may_be_trimmed(rewound):
         # The walk stopped short, or Blender itself dropped the oldest steps.
         # States kept on earlier visits would now skip over steps that were
         # not kept, and undo never skips.
@@ -887,18 +956,30 @@ def _replay_undo_history(tab, steps):
     # would only repeat them later.
     global _walking, _history_changed, _captured
     kept, _captured = _captured, 0
-    while kept and tab.undo_states:
-        _discard_states([tab.undo_states.pop()])
-        kept -= 1
+    if not steps:
+        # A fast departure may have skipped capture entirely. In that case
+        # the last capture count can belong to a different tab.
+        return
     changed = _history_changed
     _walking = True
     try:
         for _ in range(steps):
             if not _native_step(1):
                 break
+        else:
+            while kept and tab.undo_states:
+                _discard_states([tab.undo_states.pop()])
+                kept -= 1
+            return
     finally:
         _walking = False
         _history_changed = changed
+
+    # Native redo was interrupted. Restore the verified pre-switch copy,
+    # retaining the captured undo states since the native stack will reset.
+    if (not tab.draft_path or _active is not tab
+            or "FINISHED" not in _load_tab(tab, remember=False)):
+        raise RuntimeError(f"Could not replay Undo. The pre-switch copy is at {tab.draft_path}")
 
 
 def _history_available(context, direction):
@@ -927,6 +1008,7 @@ def _history_step(direction):
     path, stamp, orphans = source[-1]
     if _file_stamp(path, follow_symlinks=False) != stamp:
         source.pop()
+        _discard_states(source)
         raise OSError("That undo step is no longer available.")
     # Cached undo steps are initially written without a disk flush. Make this
     # one durable before loading it can publish it as the tab's recovery copy.
@@ -936,30 +1018,28 @@ def _history_step(direction):
     # Keep the way back: the state on screen, and, when the user has newer
     # steps in Blender's own history, the newest of those as well.
     reused = (tab.draft_path and _resumed_from == (tab.draft_path, tab.draft_stamp) and _history_pristine()
-              and _file_stamp(tab.draft_path, follow_symlinks=False) == tab.draft_stamp)
+              and _untouched_since_load() and _file_stamp(tab.draft_path, follow_symlinks=False) == tab.draft_stamp)
     if reused:
         # The state on screen is the working copy it was loaded from.
         kept = [(tab.draft_path, tab.draft_stamp, tab.draft_orphans)]
     else:
         kept = [_write_working_copy(tab, prefix, durable=False)]
-    if direction < 0 and _native_can(1):
-        changed = _history_changed
-        _walking = True
-        try:
-            while _native_step(1):
-                pass
-            kept.insert(0, _write_working_copy(tab, prefix, durable=False, verified=True))
-        except (OSError, RuntimeError):
-            _discard_states(kept)
-            raise
-        finally:
-            _walking = False
-            _history_changed = changed
-        _discard_states(tab.redo_states)
-
+    generation = _load_generation
     previous = tab.draft_path, tab.draft_stamp, tab.draft_dirty, tab.draft_orphans
-    tab.draft_path, tab.draft_stamp, tab.draft_dirty, tab.draft_orphans = path, stamp, True, orphans
+    tab.autopack = bpy.data.use_autopack
+    walked = 0
+    changed = _history_changed
     try:
+        if direction < 0 and _native_can(1):
+            _walking = True
+            try:
+                while _native_step(1):
+                    walked += 1
+                kept.insert(0, _write_working_copy(tab, prefix, durable=False, verified=True))
+            finally:
+                _walking = False
+                _history_changed = changed
+        tab.draft_path, tab.draft_stamp, tab.draft_dirty, tab.draft_orphans = path, stamp, True, orphans
         _remember_tab_view()
         with _loading_tab(tab):
             result = _restore_draft(tab)
@@ -967,9 +1047,22 @@ def _history_step(direction):
             raise RuntimeError("Blender could not load that undo step.")
     except (OSError, RuntimeError):
         tab.draft_path, tab.draft_stamp, tab.draft_dirty, tab.draft_orphans = previous
-        if not reused:
-            _discard_states(kept)
+        # Only rewind the native stack that we actually traversed. A failed
+        # write must never leave a future redo state on the screen.
+        if _load_generation == generation and _active is tab:
+            _walking = True
+            try:
+                for _ in range(walked):
+                    if not _native_step(-1):
+                        raise RuntimeError(f"Could not restore the undo position. Copy kept at {kept[-1][0]}")
+            finally:
+                _walking = False
+                _history_changed = changed
+            if not reused:
+                _discard_states(kept)
         raise
+    if walked:
+        _discard_states(tab.redo_states)
     source.pop()
     (tab.redo_states if direction < 0 else tab.undo_states).extend(kept)
     published = _sync_manifest()
@@ -989,7 +1082,7 @@ def _draft_display_path(tab):
 
 
 def _recovery_instructions(tab):
-    return (f"This is a recovery copy, kept apart from the project file. Use Open Recovery Folder "
+    return (f"This copy conflicts with its project and is kept separate. Use Open Recovery Folder "
             f"in the tab menu to find {_draft_display_path(tab)}. Open it with File > Recover > "
             f"Auto Save, then use Save As to write it to a new path.")
 
@@ -1011,11 +1104,11 @@ def _settle_lost_draft(tab):
         # Never load an unknown file as this project. Keep it for inspection.
         tab.recovery_only = True
         if not has_file:
-            return None, "This tab's working copy was changed outside Project Tabs, so it is kept as a Recovery tab."
+            return None, "This tab's working copy was changed outside Project Tabs, so it is kept as a Conflict tab."
         editable = Project(tab.path, nickname=tab.nickname)
         _tabs.insert(_tabs.index(tab), editable)
         return editable, ("This tab's working copy was changed outside Project Tabs. The saved file is open, "
-                          "and the copy is kept as a Recovery tab.")
+                          "and the copy is kept as a Conflict tab.")
     tab.draft_path, tab.draft_stamp, tab.draft_dirty, tab.draft_orphans = "", None, False, frozenset()
     if not has_file:
         if tab in _tabs and tab is not _active:
@@ -1042,6 +1135,8 @@ def _check_draft(tab):
 
 
 def _restore_draft(tab):
+    _clear_load_notice()
+    _check_project_settings()
     _check_draft(tab)
     if not tab.path:
         _check_untitled()
@@ -1057,19 +1152,23 @@ def _restore_draft(tab):
         files = preferences.filepaths
         old_load_ui = files.use_load_ui
         old_preferences_dirty = preferences.is_dirty
+        linked = _link_into_project(tab, draft)
         try:
             files.use_load_ui = False
             preferences.is_dirty = old_preferences_dirty
             result = bpy.ops.wm.recover_auto_save(
-                "EXEC_DEFAULT", filepath=draft, use_scripts=_trusted(tab.path)
+                "EXEC_DEFAULT", filepath=linked[1] if linked else draft, use_scripts=_trusted(tab.path)
             )
         finally:
             preferences_dirty = preferences.is_dirty
             files.use_load_ui = old_load_ui
             preferences.is_dirty = preferences_dirty
+            if linked:
+                _remove_project_link(linked[0], draft)
     else:
         # Recover Auto Save adopts the draft pathname when the
         # original filepath was empty. Startup loads keep it empty.
+        _restore_untitled_project(tab)
         result = bpy.ops.wm.read_homefile("EXEC_DEFAULT", filepath=draft, load_ui=False)
     if "FINISHED" in result and not _same_path(_project_path(bpy.data.filepath), tab.path):
         raise RuntimeError("Blender did not restore the original save path. Use Save As to choose a destination.")
@@ -1078,13 +1177,294 @@ def _restore_draft(tab):
             data = getattr(bpy.data, collection).get((name, None))
             if data is not None:
                 data.use_fake_user = False
+        if tab.autopack is not None and bpy.data.use_autopack != tab.autopack:
+            bpy.data.use_autopack = tab.autopack
+        if tab.path:
+            _reattach_project(tab)
     return result
 
 
+# ---------------------------------------------------------------------------
+# Blender projects (Blender 5.3 and later). A folder that holds a
+# `.blender_project` folder is a project, and Blender picks the project, with
+# its color configuration, from the path of each file it reads or saves.
+# Recover Auto Save goes by the path of the file it reads. Read from this
+# session's folder, outside every project, a tab would come back without its
+# project (no Project menu, path variables or asset libraries) and with
+# Blender's default colors, which Blender would then offer to save over the
+# project's. So a project tab's working copy is read through a second name for
+# it inside the project, and only where that cannot be made is the project
+# reconnected afterwards.
+
+_BLENDER_PROJECT_FOLDER = ".blender_project"
+_PROJECT_LINK_PREFIX = "project-tabs-"
+_PROJECT_LINK_STALE_SECONDS = 3600
+
+
+def _blender_projects_supported():
+    return hasattr(bpy.data, "project")
+
+
+def _project_root_of(path):
+    """The Blender project folder that holds the file at `path`, found the way Blender finds it, or ""."""
+    if not path or not _blender_projects_supported():
+        return ""
+    folder = os.path.dirname(path)
+    while folder:
+        if os.path.isdir(os.path.join(folder, _BLENDER_PROJECT_FOLDER)):
+            return folder
+        parent = os.path.dirname(folder)
+        if parent == folder:
+            break
+        folder = parent
+    return ""
+
+
+def _link_into_project(tab, draft):
+    """Let Blender see the correct project without changing the draft's stamp.
+
+    Even briefly creating a hard link changes the original's ctime. A
+    symbolic link leaves its identity untouched. If links are unavailable
+    the ordinary reconnect path still works, including on read-only media.
+    """
+    root = _project_root_of(tab.path)
+    if not root:
+        return None
+    meta = os.path.join(root, _BLENDER_PROJECT_FOLDER)
+    token = uuid4().hex
+    folder = os.path.join(meta, _PROJECT_LINK_PREFIX + token)
+    link = os.path.join(folder, token + ".blend")
+    try:
+        if (not _native_path_fits(link) or not stat.S_ISDIR(os.lstat(meta).st_mode)
+                or os.path.isjunction(meta)):
+            return None
+        _tidy_project_links(meta)
+        os.mkdir(folder, mode=0o700)
+    except (OSError, ValueError):
+        return None
+    try:
+        os.symlink(os.path.abspath(draft), link)
+        if (not os.path.samestat(os.stat(link), os.lstat(draft))
+                or _file_stamp(draft, follow_symlinks=False) != tab.draft_stamp):
+            raise OSError("The linked draft changed.")
+    except (OSError, NotImplementedError, ValueError):
+        _remove_project_link(folder, draft)
+        return None
+    return folder, link
+
+
+def _remove_project_link(folder, expected=None):
+    # The project tree belongs to the user. Only unlink the precise symbolic
+    # link we made. A replacement file or any extra contents must survive.
+    meta, name = os.path.split(folder)
+    token = name.removeprefix(_PROJECT_LINK_PREFIX)
+    if not name.startswith(_PROJECT_LINK_PREFIX) or not re.fullmatch("[0-9a-f]{32}", token):
+        return
+    link = os.path.join(folder, token + ".blend")
+    try:
+        if any(not stat.S_ISDIR(os.lstat(p).st_mode) or os.path.isjunction(p) for p in (meta, folder)):
+            return
+        if os.path.lexists(link):
+            if not stat.S_ISLNK(os.lstat(link).st_mode):
+                return
+            target = os.readlink(link)
+            if expected is not None:
+                if not _same_path(target, os.path.abspath(expected)):
+                    return
+            else:
+                # A stale link is ours only if the target also points into
+                # one of our session folders. Never follow it during cleanup.
+                session = os.path.dirname(target)
+                if (not os.path.basename(session).startswith("session-")
+                        or os.path.normcase(os.path.dirname(session)) != os.path.normcase(_draft_root())):
+                    return
+            os.unlink(link)
+        elif expected is None:
+            return
+        os.rmdir(folder)
+    except OSError:
+        pass
+
+
+def _tidy_project_links(meta):
+    # Only a link left after a crash is eligible, never a directory by
+    # name or age alone. Do not traverse metadata symlinks or junctions.
+    limit = time.time() - _PROJECT_LINK_STALE_SECONDS
+    try:
+        if not stat.S_ISDIR(os.lstat(meta).st_mode) or os.path.isjunction(meta):
+            return
+        with os.scandir(meta) as entries:
+            stale = [entry.path for entry in entries
+                     if entry.name.startswith(_PROJECT_LINK_PREFIX) and entry.is_dir(follow_symlinks=False)
+                     and entry.stat(follow_symlinks=False).st_mtime < limit]
+    except OSError:
+        return
+    for folder in stale:
+        _remove_project_link(folder)
+
+
+def _active_project_root():
+    project = getattr(bpy.data, "project", None)
+    return project.root_path if project is not None else ""
+
+
+def _check_project_settings():
+    # A project's config is separate from the .blend. A draft cannot
+    # checkpoint these settings or the paths of project asset libraries.
+    if getattr(getattr(bpy.data, "project", None), "is_dirty", False):
+        raise RuntimeError("Save the changes to the Blender project configuration before continuing.")
+
+
+def _restore_untitled_project(tab):
+    # read_homefile always inherits the current project, even when given a
+    # draft from a completely different project. Restore the right context
+    # first. Project Open/Close itself loads a blank file. Give it a separate
+    # identity, so a failed second load cannot bind a blank scene to a draft.
+    root = tab.untitled_root
+    if not _blender_projects_supported() or _same_path(_active_project_root(), root):
+        return
+    if root and not os.path.isdir(os.path.join(root, _BLENDER_PROJECT_FOLDER)):
+        raise OSError(f"The Blender project for this Untitled tab is unavailable at {root}. Its draft is kept.")
+    preferences = bpy.context.preferences
+    files = preferences.filepaths
+    load_ui, dirty = files.use_load_ui, preferences.is_dirty
+    try:
+        files.use_load_ui = False
+        preferences.is_dirty = dirty
+        with _loading_tab(Project("")):
+            if root:
+                result = bpy.ops.project.open("EXEC_DEFAULT", directory=root, skip_save_check=True)
+            else:
+                result = bpy.ops.project.close("EXEC_DEFAULT", skip_save_check=True)
+    finally:
+        dirty = preferences.is_dirty
+        files.use_load_ui = load_ui
+        preferences.is_dirty = dirty
+    if "FINISHED" not in result or not _same_path(_active_project_root(), root):
+        raise RuntimeError("Blender could not restore the Untitled tab's project. Its draft is kept.")
+    _check_draft(tab)
+
+
+def _reattach_project(tab):
+    """Give a tab restored from its working copy the Blender project its file belongs to.
+
+    Blender activates the project of the open file's path whenever it saves,
+    Save Copy included. A copy saved into this session's folder, and removed
+    again, is enough. Returns whether the tab is in its project."""
+    global _load_notice
+    root = _project_root_of(tab.path)
+    if not root or _same_path(_active_project_root(), root):
+        return True
+    preferences = bpy.context.preferences
+    files = preferences.filepaths
+    preview = getattr(files, "file_preview_type", None)
+    dirty_preferences = preferences.is_dirty
+    autopack = bpy.data.use_autopack
+    error = ""
+    try:
+        with tempfile.TemporaryDirectory(prefix="project-", dir=_session_directory(),
+                                         ignore_cleanup_errors=True) as directory:
+            copy = os.path.join(directory, "Project.blend")
+            if not _native_path_fits(copy + "@"):
+                raise OSError("The recovery path is too long for Blender.")
+            try:
+                # The copy is thrown away: no preview render, and no packing
+                # of external files into the open project on its account.
+                if preview not in (None, "NONE"):
+                    files.file_preview_type = "NONE"
+                if autopack:
+                    bpy.data.use_autopack = False
+                bpy.ops.wm.save_as_mainfile(
+                    "EXEC_DEFAULT", filepath=copy, copy=True, relative_remap=False, compress=False,
+                )
+            finally:
+                if autopack:
+                    bpy.data.use_autopack = True
+                if preview not in (None, "NONE"):
+                    files.file_preview_type = preview
+                    preferences.is_dirty = dirty_preferences
+    except (OSError, RuntimeError) as failure:
+        error = str(failure).strip()
+    if _same_path(_active_project_root(), root):
+        _note_project_colors(tab)
+        return True
+    print(f"Project Tabs could not reconnect {tab.label} to its Blender project {root}: {error}".rstrip(": "))
+    _load_notice = (f"{tab.label} belongs to the Blender project in {root}, but Blender did not reconnect "
+                    f"it after restoring its unsaved changes. Save the tab to reconnect it.")
+    return False
+
+
+def _note_project_colors(tab):
+    """Say once per tab when its project has its own color configuration.
+
+    Blender loads a project's OpenColorIO configuration while it reads a file
+    from the project. The working copy was read outside it, with Blender's
+    own configuration, and Blender adjusted the scene's display and view
+    settings to that one. Reconnecting the project afterwards does not reload
+    colors; only opening the saved file does."""
+    global _load_notice, _load_notice_tab
+    project = getattr(bpy.data, "project", None)
+    try:
+        own_colors = project is not None and project.ocio_config != "BLENDER"
+    except (AttributeError, TypeError):
+        own_colors = False
+    if not own_colors or tab.tab_id in _color_notices:
+        return
+    _load_notice_tab = tab.tab_id
+    _load_notice = (f"{tab.label}'s Blender project uses its own color configuration, which Blender applies "
+                    f"only when it opens a file. This tab came back with Blender's default colors, and its "
+                    f"display and view settings may have changed. Saving it makes Blender ask whether to "
+                    f"overwrite the file with the colors in use now: that keeps your changes. File > Revert "
+                    f"then shows it with the project's colors; check its display and view settings there.")
+
+
+def _clear_load_notice():
+    global _load_notice, _load_notice_tab
+    _load_notice, _load_notice_tab = "", ""
+
+
+def _take_load_notice(operator=None):
+    """Hand over what the last tab load could not do, reported through `operator` if given.
+
+    The caller shows it, so a color note counts as given from here on."""
+    notice, tab_id = _load_notice, _load_notice_tab
+    _clear_load_notice()
+    if notice and tab_id:
+        _color_notices.add(tab_id)
+    if notice and operator is not None:
+        _tell(operator, "WARNING", notice)
+    return notice
+
+
 def _redraw_topbar():
-    area = getattr(bpy.context, "area", None)
-    if area and area.type == "TOPBAR":
-        area.tag_redraw()
+    # A shortcut, deferred answer or timer usually has no top bar in context.
+    # Invalidate headers in all windows, without repainting the viewports.
+    manager = getattr(bpy.context, "window_manager", None)
+    current = getattr(bpy.context, "area", None)
+    if current is not None and current.type == "TOPBAR":
+        current.tag_redraw()
+    for window in manager.windows if manager is not None else ():
+        for area in getattr(window, "global_areas", ()):
+            if area.type == "TOPBAR" and area != current:
+                area.tag_redraw()
+
+
+def _redraw_every_topbar():
+    """Redraw the tab strip of every window from a timer.
+
+    The top bar is one of a window's global areas, which Python cannot reach:
+    `Screen.areas` leaves them out. Tabs reopened after a crash did not show
+    until the pointer passed over the top bar. Writing a workspace setting
+    back unchanged makes Blender redraw every region of its windows, and
+    changes nothing else: not the file, the scene or the undo history."""
+    try:
+        manager = bpy.context.window_manager
+        for window in (manager.windows if manager is not None else ()):
+            workspace = window.workspace
+            if workspace is not None:
+                workspace.use_filter_by_owner = workspace.use_filter_by_owner
+    except (AttributeError, ReferenceError, RuntimeError, TypeError):
+        pass
 
 
 def _can_suspend():
@@ -1096,10 +1476,14 @@ def _can_suspend():
 @persistent
 def _load_post(filepath):
     global _active, _recovered, _history_changed, _load_generation, _review
-    global _legacy_view_request, _touched, _settled_signature, _resumed_from
+    global _legacy_view_request, _touched, _settled_signature, _resumed_from, _geometry_changed
 
+    _stop_motion()
     if _load_target is None:
         _review = None
+        # A native Open or Revert supersedes any delayed first-visit view.
+        if _active is not None:
+            _drop_view_reader(_active)
 
     path = _project_path(bpy.data.filepath)
     loaded_path = _project_path(filepath)
@@ -1125,6 +1509,7 @@ def _load_post(filepath):
     # what was loaded. A load Blender made itself is never settled.
     _touched = True
     _settled_signature = None
+    _geometry_changed = False
     _resumed_from = (target.draft_path, target.draft_stamp) if resumed else None
     if (_active is not None and _active is not target and not (_active.path or _active.draft_path)
             and _active in _tabs):
@@ -1153,15 +1538,25 @@ def _load_post(filepath):
             # Native Open/Revert requests the on-disk version. Leave any
             # clean checkpoint on disk for separate recovery.
             _clear_draft(tab, preserve=True)
+        if target and _original_changed(tab):
+            # A clean tab can still own undo history from the old file.
+            _discard_states(tab.undo_states)
+            _discard_states(tab.redo_states)
+            tab.views = None
+            tab.pending_view = None
         tab.file_stamp = _file_stamp(path)
     _active = tab
     if path:
         _visited_project_paths.add(path)
+    elif not resumed:
+        tab.untitled_root = _active_project_root()
     if target is None:
         # Blender loaded this project itself, so undo steps kept for the tab
         # no longer lead to what is on screen.
         _discard_states(tab.undo_states)
         _discard_states(tab.redo_states)
+        _settled_signature = _content_signature()
+    _watch_load_flags(_load_generation, target is not None)
     if _recovered and not bpy.app.background:
         # Tell Blender itself that this project has unsaved changes: for the
         # title bar, and for its own prompt when its window is closed.
@@ -1180,12 +1575,22 @@ def _load_post(filepath):
     _redraw_topbar()
 
 
+_geometry_changed = False
+
+
 @persistent
-def _mark_touched(*_args):
+def _mark_touched(_scene=None, depsgraph=None):
     # Any re-evaluation of the scene or change of frame, including edits made
     # from scripts that Blender does not count as unsaved changes.
-    global _touched
+    global _touched, _geometry_changed
     _touched = True
+    # A script can change vertices without pushing Undo. Notice an update
+    # to the mesh itself, without hashing every vertex or treating selection,
+    # camera navigation or a modifier evaluation as mesh edits.
+    if (not _geometry_changed and not _walking and _settled_signature is not None
+            and depsgraph is not None and depsgraph.id_type_updated("MESH")):
+        _geometry_changed = any(isinstance(change.id, bpy.types.Mesh) and change.is_updated_geometry
+                                for change in depsgraph.updates)
 
 
 def _evaluate_pending():
@@ -1212,13 +1617,29 @@ def _content_signature():
 
     Scripts can set custom properties (`obj["key"] = value`), write to texts,
     and add datablocks without an undo step, a modified flag or a scene
-    update. Everything else a script or the user changes is reported."""
+    update. Supplement Blender’s own signals for common direct writes."""
     counts = []
-    props = []
+    props = [bpy.data.use_autopack]
     for collection in _datablock_collections():
         items = getattr(bpy.data, collection)
         counts.append(len(items))
         for data in items:
+            props.append(data.name)
+            if collection == "objects" and data.animation_data is None:
+                rotation = (data.rotation_quaternion if data.rotation_mode == "QUATERNION" else
+                            data.rotation_axis_angle if data.rotation_mode == "AXIS_ANGLE" else data.rotation_euler)
+                props.append((tuple(data.location), tuple(rotation), tuple(data.scale)))
+            elif collection == "scenes":
+                render = data.render
+                props.append((data.camera.name if data.camera else None, render.engine, render.filepath,
+                              render.resolution_x, render.resolution_y, render.resolution_percentage))
+            elif collection == "cameras" and data.animation_data is None:
+                props.append((data.type, data.lens, data.shift_x, data.shift_y, data.ortho_scale,
+                              data.clip_start, data.clip_end))
+            elif collection == "materials" and data.animation_data is None:
+                props.append((tuple(data.diffuse_color), data.roughness, data.metallic))
+            elif collection == "worlds" and data.animation_data is None:
+                props.append(tuple(data.color))
             if data.keys():
                 props.append((collection, data.name, _props_digest(data)))
             if collection == "objects" and data.type == "ARMATURE" and data.pose is not None:
@@ -1236,27 +1657,62 @@ def _settle_now():
     saved in Edit Mode, the restored view, local view. None of that is a
     change, so it is evaluated before the slate is wiped. Any change after
     this point counts, however soon it comes."""
-    global _touched, _settled_signature
+    global _touched, _settled_signature, _geometry_changed
     _evaluate_pending()
+    _geometry_changed = False
     _touched = False
     _settled_signature = _content_signature()
+
+
+_loading_flags = None
+
+
+def _watch_load_flags(generation, managed):
+    # The notifier that clears Blender's file flag runs after load_post. In a
+    # burst of switches that flag can still describe the previous project.
+    global _loading_flags
+    _loading_flags = None
+    if not managed or bpy.app.background:
+        return
+    _loading_flags = generation
+
+    def finish():
+        global _loading_flags, _history_changed
+        if generation == _load_generation and _loading_flags == generation:
+            _loading_flags = None
+            # An undo push made in the very same event as the load can have
+            # its dirty flag cleared by that same notifier.
+            if _native_can(-1):
+                _history_changed = True
+        return None
+
+    bpy.app.timers.register(finish, first_interval=0.0)
+
+
+def _file_modified():
+    if _loading_flags == _load_generation:
+        return _native_can(-1)
+    return bpy.data.is_dirty
 
 
 def _blender_modified():
     # Blender's own unsaved-changes flag, apart from the one Project Tabs set
     # for a tab that came back with unsaved changes. Changes made after that
     # still show up as undo steps or scene updates.
-    return bpy.data.is_dirty and _tagged != _load_generation
+    return _file_modified() and _tagged != _load_generation
 
 
 def _untouched_since_load():
-    if _touched or _history_changed or _blender_modified() or _native_can(-1):
+    if (_touched or _geometry_changed or _history_changed or _blender_modified()
+            or _native_can(-1) or _images_have_edits()):
         return False
     return _settled_signature is not None and _content_signature() == _settled_signature
 
 
 def _leave_active(source, dirty, *, undo=True):
     """Record the project being left. Returns how many undo steps were walked back."""
+    _check_project_settings()
+    source.autopack = bpy.data.use_autopack
     stale = _original_changed(source)
     if stale and not dirty:
         # Nothing unsaved, and the file on disk is newer. There is nothing to
@@ -1265,7 +1721,7 @@ def _leave_active(source, dirty, *, undo=True):
         _discard_states(source.undo_states)
         _discard_states(source.redo_states)
         return 0
-    if _untouched_since_load():
+    if (not dirty or _resumed_from is not None) and _untouched_since_load():
         if (_resumed_from is not None and source.draft_path
                 and _resumed_from == (source.draft_path, source.draft_stamp)
                 and _file_stamp(source.draft_path, follow_symlinks=False) == source.draft_stamp):
@@ -1278,7 +1734,7 @@ def _leave_active(source, dirty, *, undo=True):
             return 0
     if stale:
         # Something else rewrote the file while it had unsaved changes. Keep
-        # those changes; coming back opens them as a Recovery tab beside the
+        # those changes; coming back opens them as a Conflict tab beside the
         # newer file. Its undo steps belonged to the old file.
         _discard_states(source.undo_states)
         _discard_states(source.redo_states)
@@ -1379,6 +1835,8 @@ def _schedule_restored_dirty(generation):
 def _save_post(filepath):
     global _active, _recovered, _history_changed, _touched, _settled_signature, _resumed_from, _tagged
 
+    global _loading_flags, _geometry_changed
+
     # Save Copy leaves this native path unchanged. Save As updates it.
     path = _project_path(bpy.data.filepath)
     if not path or not _same_path(_project_path(filepath), path):
@@ -1387,14 +1845,20 @@ def _save_post(filepath):
     _recovered = False
     _history_changed = False
     _tagged = None
+    _loading_flags = None
     # The file now holds what is on screen.
+    _geometry_changed = False
     _touched = False
     _settled_signature = _content_signature()
     _resumed_from = None
     if _active is None:
         return
-    _clear_draft(_active)
+    # A native file save can leave paint unsaved. Keep the previous copy
+    # for manual recovery, but never relabel stale data as the current save.
+    _clear_draft(_active, preserve=_active.draft_dirty and _images_have_edits())
     if not _same_path(_active.path, path):
+        _drop_view_reader(_active)
+        _active.pending_view = None
         # Kept undo steps reopen at the old save path.
         _discard_states(_active.undo_states)
         _discard_states(_active.redo_states)
@@ -1410,11 +1874,12 @@ def _save_post(filepath):
             tab.recovery_only = True
         else:
             _clear_draft(tab, preserve=True)
-            tab.nickname = _active.nickname or tab.nickname
-            _drop_view_reader(_active)
-            _tabs.remove(_active)
-            _active = tab
+            # Save As belongs to the writer. Never adopt the destination's
+            # camera, workspace, cached reader, nickname or tab identity.
+            _drop_view_reader(tab)
+            _tabs.remove(tab)
     _active.path = path
+    _active.untitled_root = ""
     _active.file_stamp = _file_stamp(path)
     _sync_manifest()
     _redraw_topbar()
@@ -1437,7 +1902,8 @@ def _stash_session():
                 "path": tab.path, "nickname": tab.nickname, "file_stamp": tab.file_stamp,
                 "draft_path": tab.draft_path, "draft_stamp": tab.draft_stamp, "draft_dirty": tab.draft_dirty,
                 "draft_orphans": sorted(tab.draft_orphans), "recovery_only": tab.recovery_only,
-                "tab_id": tab.tab_id,
+                "untitled_root": tab.untitled_root,
+                "autopack": tab.autopack, "tab_id": tab.tab_id, "views": tab.views, "pending_view": tab.pending_view,
             }
             for tab in _tabs
         ],
@@ -1468,6 +1934,8 @@ def _adopt_session():
                 draft_dirty=entry["draft_dirty"],
                 draft_orphans=frozenset(tuple(item) for item in entry["draft_orphans"]),
                 recovery_only=entry["recovery_only"], tab_id=entry["tab_id"],
+                untitled_root=entry.get("untitled_root", ""),
+                autopack=entry.get("autopack"), views=entry.get("views"), pending_view=entry.get("pending_view"),
             )
             if tab.draft_path and _file_stamp(tab.draft_path, follow_symlinks=False) != tab.draft_stamp:
                 if tab.recovery_only or not tab.path:
@@ -1506,8 +1974,12 @@ def _adopt_session():
 
 
 def _initialize():
-    if _active is None and not _adopt_session():
-        _load_post("")
+    if _active is None:
+        if _adopt_session():
+            # Disabling sealed the list. The same tabs are live again.
+            _sync_manifest()
+        else:
+            _load_post("")
 
 
 @persistent
@@ -1519,11 +1991,21 @@ def _mark_history_changed(_scene):
 
 
 def _project_has_edits():
-    return _recovered or _history_changed or bpy.data.is_dirty
+    return _recovered or _history_changed or _geometry_changed or _file_modified()
 
 
 def _images_have_edits():
-    return any(image.is_dirty for image in bpy.data.images)
+    images = bpy.data.images
+    # Avoid wrapping every Image in Python on every header redraw. Read the
+    # actual flags every time, including for paint operations with no undo.
+    if len(images) >= 64:
+        try:
+            flags = bytearray(len(images))
+            images.foreach_get("is_dirty", memoryview(flags).cast("?"))
+            return any(flags)
+        except (AttributeError, TypeError, ValueError, RuntimeError):
+            pass
+    return any(image.is_dirty for image in images)
 
 
 def _blender_sees_edits():
@@ -1532,7 +2014,10 @@ def _blender_sees_edits():
 
 
 def _active_unsaved():
-    return _project_has_edits() or _images_have_edits()
+    # Called at action boundaries, outside the header redraw path. Include
+    # script changes that bypass Blender's undo and dirty notifications.
+    return (_project_has_edits() or _images_have_edits()
+            or (_settled_signature is not None and _content_signature() != _settled_signature))
 
 
 def _tab_unsaved(tab):
@@ -1577,7 +2062,7 @@ def _original_changed(tab):
 def _refresh_stale_tab(tab):
     """Deal with a background tab whose project file was rewritten by something else.
 
-    Returns the tab to load and whether a Recovery tab was set aside.
+    Returns the tab to load and whether a Conflict tab was set aside.
     """
     if not tab.draft_path or tab.recovery_only or not _original_changed(tab) or not os.path.isfile(tab.path):
         return tab, False
@@ -1612,8 +2097,21 @@ def _load(path, mode):
 def _remember_tab_view():
     if _active is not None and not bpy.app.background:
         try:
+            job = _view_jobs.get(_active.tab_id)
+            if job is not None and job.baseline == _view_state.signature(bpy.context):
+                # The temporary framing on a first visit is not the tab's
+                # camera. A quick switch must leave the saved view eligible
+                # to finish in the background or be read again on return.
+                views = _finish_view_reader(_active)
+                if views:
+                    _active.views = views
+                elif views is None and job.path and job.stamp is not None:
+                    _active.pending_view = job.path, job.stamp
+                return
+            _drop_view_reader(_active)
+            _active.pending_view = None
             _active.views = _view_state.capture(bpy.context)
-        except (ReferenceError, RuntimeError, TypeError) as error:
+        except (AttributeError, ReferenceError, RuntimeError, TypeError, ValueError) as error:
             print(f"Project Tabs could not remember the departing view: {error}")
 
 
@@ -1622,9 +2120,28 @@ def _start_view_reader(tab):
     # project, so a first visit never waits for it.
     if tab.views is not None or tab.tab_id in _view_jobs or bpy.app.background:
         return
+    if _view_jobs and _active is not tab:
+        # Let the currently visible tab keep its reader until the new file
+        # actually opens. A failed switch must not strand its placeholder.
+        return
+    # A reader loads an entire .blend. Rapidly opening several files must
+    # never create an unbounded set of concurrent Blender processes.
+    for tab_id in list(_view_jobs):
+        _view_jobs.pop(tab_id).close()
     path = tab.draft_path or tab.path or _view_state.startup_file()
+    if tab.pending_view is not None:
+        original, expected = tab.pending_view
+        if _file_stamp(original) == expected:
+            path = original
+        else:
+            tab.pending_view = None
+    if not path:
+        # Factory Untitled has no saved file or custom views to read.
+        tab.views = []
+        return
+    stamp = _file_stamp(path)
     job = _view_state.SavedViewReader(path)
-    job.stamp = _file_stamp(path) if path else None
+    job.stamp = stamp
     _view_jobs[tab.tab_id] = job
 
 
@@ -1642,41 +2159,47 @@ def _finish_view_reader(tab, wait=0.0):
     if views is None:
         return None
     del _view_jobs[tab.tab_id]
+    tab.pending_view = None
     if job.path and (job.stamp is None or _file_stamp(job.path) != job.stamp):
         return []
     return views
 
 
 def _poll_view_readers():
-    global _touched
+    global _touched, _geometry_changed
     for tab_id, job in list(_view_jobs.items()):
         tab = _find("", tab_id)
         if tab is None or tab not in _tabs or tab.views is not None:
-            # The tab was closed, or the user left it and its live view is
-            # already remembered.
+            # The tab was closed or its live view was already remembered.
             _view_jobs.pop(tab_id).close()
             continue
         views = _finish_view_reader(tab)
         if views is None:
             continue
-        tab.views = views
         try:
+            if (tab is _active and job.baseline is not None
+                    and job.baseline != _view_state.signature(bpy.context)):
+                # An orbit, a local camera switch or even just a change of
+                # camera zoom/offset made after opening beats the saved view.
+                tab.views = _view_state.capture(bpy.context)
+                continue
+            tab.views = views
             # Only move the viewport if the user has not navigated meanwhile.
             # Without a saved view, the scene framed on arrival stays as it is.
-            if (views and tab is _active and job.baseline is not None
-                    and job.baseline == _view_state.signature(bpy.context)):
+            if views and tab is _active and job.baseline is not None:
                 # Restoring a view can re-evaluate the scene (local view,
                 # collections hidden in this viewport). Keep what was already
                 # known about real changes, and add nothing for this.
                 touched = _touched
                 _evaluate_pending()
                 touched = touched or _touched
+                geometry = _geometry_changed
                 _view_state.restore(bpy.context, views)
                 _evaluate_pending()
-                _touched = touched
+                _touched, _geometry_changed = touched, geometry
         except (AttributeError, ReferenceError, RuntimeError, TypeError, ValueError) as error:
             print(f"Project Tabs could not restore the saved view: {error}")
-    return 0.2 if _view_jobs else None
+    return 0.1 if _view_jobs else None
 
 
 def _restore_tab_view(tab):
@@ -1685,41 +2208,48 @@ def _restore_tab_view(tab):
     try:
         if tab.views is None:
             _start_view_reader(tab)
-            # Small projects are read by the time they load. Larger ones show
-            # the whole scene at once, and their saved view follows unless
-            # the user has moved the view by then.
-            views = _finish_view_reader(tab, wait=0.25)
+            # Never block Blender on a second Blender's startup or disk I/O.
+            views = _finish_view_reader(tab)
             if views is None:
                 _view_state.restore(bpy.context, [])
                 _view_jobs[tab.tab_id].baseline = _view_state.signature(bpy.context)
                 if not bpy.app.timers.is_registered(_poll_view_readers):
-                    bpy.app.timers.register(_poll_view_readers, first_interval=0.2, persistent=True)
+                    bpy.app.timers.register(_poll_view_readers, first_interval=0.1, persistent=True)
                 return
             tab.views = views
         _view_state.restore(bpy.context, tab.views)
     except (AttributeError, KeyError, ReferenceError, RuntimeError, TypeError, ValueError) as error:
         # A UI restore is optional. The newly loaded project and its draft
         # still belong to the selected tab if a viewport cannot be restored.
+        _drop_view_reader(tab)
         print(f"Project Tabs could not restore the selected view: {error}")
 
 
 def _load_tab(tab, *, remember=True):
     global _legacy_view_request
     _legacy_view_request = None
+    _clear_load_notice()
+    _check_project_settings()
     if remember:
         _remember_tab_view()
     _start_view_reader(tab)
-    with _loading_tab(tab):
-        if tab.draft_path:
-            result = _restore_draft(tab)
-        else:
-            result = _load(tab.path, "EXEC_DEFAULT")
-    if "FINISHED" in result:
-        if _active is not tab:
-            raise RuntimeError("Blender loaded a different project than expected. Check the active project before saving.")
-        _restore_tab_view(tab)
-        _settle_now()
-    return result
+    loaded = False
+    try:
+        with _loading_tab(tab):
+            if tab.draft_path:
+                result = _restore_draft(tab)
+            else:
+                result = _load(tab.path, "EXEC_DEFAULT")
+        if "FINISHED" in result:
+            if _active is not tab:
+                raise RuntimeError("Blender loaded a different project than expected. Check the active project before saving.")
+            loaded = True
+            _restore_tab_view(tab)
+            _settle_now()
+        return result
+    finally:
+        if not loaded:
+            _drop_view_reader(tab)
 
 
 def _load_with_save_prompt(context, path):
@@ -2058,7 +2588,7 @@ class _ProjectTransition(_DiscardConfirmation):
             _tell(
                 self, "WARNING",
                 f"{tab.label} changed on disk. The newer file is open, and this tab's unsaved "
-                f"state is kept as a Recovery tab.",
+                f"state is kept as a Conflict tab.",
             )
         try:
             if tab.draft_path:
@@ -2091,11 +2621,13 @@ class _ProjectTransition(_DiscardConfirmation):
             return {"CANCELLED"}
         finally:
             _sync_manifest()
+        if "FINISHED" in result:
+            _take_load_notice(self)
         if changed_underneath and "FINISHED" in result:
             _tell(
                 self, "WARNING",
                 f"{source.file_label} was changed on disk by another program while it had unsaved "
-                f"changes. They are kept and open as a Recovery tab when you return to it.",
+                f"changes. They are kept and open as a Conflict tab when you return to it.",
             )
         return {"CANCELLED"} if "CANCELLED" in result else {"FINISHED"}
 
@@ -2293,34 +2825,101 @@ class _Drag:
     first: int
     last: int
 
+    def order(self):
+        return tuple(t.number for t in _tabs[self.first:self.last + 1])
 
-def _drag_begin(tab):
-    global _drag
+
+class _HeaderMotion(_tab_motion.Motion):
+    def __init__(self, drag, seconds, region):
+        super().__init__(drag.order(), drag.tab.number, seconds)
+        self.region = region
+        # Freeze displayed labels during this gesture, including duplicate
+        # names and dirty markers. Avoid scanning project images per frame.
+        _strip_rebuild()
+        self.titles = {number: title for _, title, _, number in _strip_items[drag.first:drag.last + 1]}
+
+
+def _stop_motion():
+    global _motion
+    if bpy.app.timers.is_registered(_motion_tick):
+        bpy.app.timers.unregister(_motion_tick)
+    _motion = None
+
+
+def _motion_tick():
+    # Invalidate only the header that owns the gesture. No timer is needed
+    # while the pointer is still and the other tabs have reached their slots.
+    global _motion
+    if _motion is not None:
+        try:
+            _motion.region.tag_redraw()
+        except (ReferenceError, RuntimeError):
+            pass
+        else:
+            if _motion.moving(time.monotonic()):
+                return 1.0 / 90
+            if not _motion.released:
+                return None
+    _motion = None
+    _redraw_topbar()
+    return None
+
+
+def _animate_strip():
+    if not bpy.app.timers.is_registered(_motion_tick):
+        bpy.app.timers.register(_motion_tick, first_interval=0.0)
+
+
+def _drag_begin(tab, region=None, bounds=None):
+    global _drag, _motion
+    _stop_motion()
     index = _tabs.index(tab)
-    start, count = _strip_window
+    start, count = bounds or _strip_window
     if not (count and start <= index < start + count):
         start, count = 0, len(_tabs)
     # A tab moves among the tabs that are on screen.
     _drag = _Drag(tab, index, start, min(start + count, len(_tabs)) - 1)
+    if region is not None and not bpy.app.background:
+        seconds = _addon_setting("slide_ms", _SLIDE_MS) / 1000.0
+        if seconds > 0.0:
+            _motion = _HeaderMotion(_drag, seconds, region)
 
 
 def _drag_move(steps):
     """Follow the pointer. Returns True when the tab changed places."""
     if _drag is None or _drag.tab not in _tabs:
         return False
-    target = max(_drag.first, min(_drag.last, _drag.origin + int(round(steps))))
+    pointer = max(_drag.first, min(_drag.last, _drag.origin + steps))
     source = _tabs.index(_drag.tab)
-    if target == source:
-        return False
-    _tabs.insert(target, _tabs.pop(source))
-    return True
+    # A small dead band prevents jitter at the boundary between slots.
+    target = source if abs(pointer - source) < .54 else int(pointer + .5)
+    if target != source:
+        _tabs.insert(target, _tabs.pop(source))
+    if _motion is not None:
+        order = _drag.order()
+        if order != _motion.order and _motion.slides.keys() != set(order):
+            _stop_motion()
+        else:
+            _motion.follow(order, pointer - _drag.first, time.monotonic())
+            _animate_strip()
+    return target != source
 
 
-def _drag_end(cancel=False):
-    global _drag
+def _drag_end(cancel=False, *, settle=False):
+    global _drag, _strip_anchor
     drag, _drag = _drag, None
     if drag is not None and cancel and drag.tab in _tabs:
         _tabs.insert(min(drag.origin, len(_tabs) - 1), _tabs.pop(_tabs.index(drag.tab)))
+    if settle and drag is not None and drag.tab in _tabs and _active in _tabs:
+        order = drag.order()
+        # When additional tabs are hidden, re-centering immediately after
+        # dropping would shift the destination away from the pointer.
+        _strip_anchor = (_active.number, drag.first, order)
+        if _motion is not None and _motion.slides.keys() == set(order):
+            _motion.release(order, time.monotonic())
+            _animate_strip()
+            return
+    _stop_motion()
 
 
 class PROJECT_TABS_OT_grab(Operator):
@@ -2336,8 +2935,11 @@ class PROJECT_TABS_OT_grab(Operator):
         tab = _find("", self.tab_id)
         if tab is None or context.window is None or _grabbing:
             return {"CANCELLED"}
+        _stop_motion()
         self._window = context.window
         self._area = context.area
+        self._region = context.region if self._area and self._area.type == "TOPBAR" else None
+        self._bounds = _strip_bounds(context) if self._region is not None else None
         self._moved = False
         # Blender still holds the pressed button, waiting to start its own
         # drag-to-toggle across neighbouring buttons. Redrawing the strip from
@@ -2349,8 +2951,8 @@ class PROJECT_TABS_OT_grab(Operator):
             return {"FINISHED"}
         scale = max(context.preferences.system.ui_scale, 0.1)
         self._start_x = event.mouse_x
-        self._step = _TAB_UNITS * 20.0 * scale
-        self._threshold = 10.0 * scale
+        self._step = int(_TAB_UNITS * _tab_motion.widget_unit(context.preferences.system))
+        self._threshold = 5.0 * scale
         if not context.window_manager.modal_handler_add(self):
             return {"CANCELLED"}
         _grabbing = True
@@ -2361,30 +2963,33 @@ class PROJECT_TABS_OT_grab(Operator):
             return self._follow(context, event)
         except Exception:
             # Never leave the strip thinking a tab is still held.
-            global _grabbing
-            _drag_end(cancel=True)
-            _grabbing = False
+            PROJECT_TABS_OT_grab.cancel(self, context)
             raise
 
     def _follow(self, context, event):
         tab = _find("", self.tab_id)
         if tab is None or tab not in _tabs:
             return self._end(context, None, cancel=True)
-        if event.type in {"MOUSEMOVE", "INBETWEEN_MOUSEMOVE"}:
+        # Coalesced input may deliver the first significant motion on release.
+        dropped = event.type == "LEFTMOUSE" and event.value == "RELEASE"
+        if event.type in {"MOUSEMOVE", "INBETWEEN_MOUSEMOVE"} or dropped:
             offset = event.mouse_x - self._start_x
             if _drag is None and abs(offset) > self._threshold and len(_tabs) > 1:
-                _drag_begin(tab)
+                _drag_begin(tab, getattr(self, "_region", None), getattr(self, "_bounds", None))
                 context.window.cursor_modal_set("HAND_CLOSED")
                 if self._area is not None:
                     self._area.tag_redraw()
-            if _drag is not None and _drag_move(offset / self._step):
-                self._moved = True
-                if self._area is not None:
+            if _drag is not None:
+                changed = _drag_move(offset / self._step)
+                self._moved |= changed
+                if _motion is not None:
+                    _motion.region.tag_redraw()
+                elif changed and self._area is not None:
                     self._area.tag_redraw()
-            return {"RUNNING_MODAL"}
+            return self._end(context, tab) if dropped else {"RUNNING_MODAL"}
         if event.type in {"ESC", "RIGHTMOUSE"} and event.value == "PRESS":
             return self._end(context, tab, cancel=True)
-        if event.value == "RELEASE" and event.type in {"LEFTMOUSE", "RET", "NUMPAD_ENTER"}:
+        if event.value == "RELEASE" and event.type in {"RET", "NUMPAD_ENTER"}:
             return self._end(context, tab)
         # A second press or a lost window means the release went missing.
         if event.type == "WINDOW_DEACTIVATE" or (event.type == "LEFTMOUSE" and event.value == "PRESS"):
@@ -2394,11 +2999,13 @@ class PROJECT_TABS_OT_grab(Operator):
     def _end(self, context, tab, *, cancel=False, switch=True):
         global _grabbing
         dragging = _drag is not None
-        _drag_end(cancel)
+        _drag_end(cancel, settle=dragging and switch and tab is not None)
         _grabbing = False
         if dragging and context.window is not None:
             context.window.cursor_modal_restore()
         _refresh_strip(self._area)
+        if dragging and _motion is None:
+            _redraw_topbar()
         # A press that never carried the tab to another place is a click,
         # however much the pointer wobbled.
         if switch and not cancel and not self._moved and tab is not None:
@@ -2408,6 +3015,11 @@ class PROJECT_TABS_OT_grab(Operator):
     def cancel(self, _context):
         # Blender removed the operator, for example because a file loaded.
         global _grabbing
+        if _drag is not None:
+            try:
+                self._window.cursor_modal_restore()
+            except (AttributeError, ReferenceError, RuntimeError):
+                pass
         _drag_end(cancel=True)
         _grabbing = False
 
@@ -2418,7 +3030,7 @@ def _keep(text):
     return _strings.setdefault(text, text)
 
 
-def _strip_rebuild(state=None):
+def _strip_rebuild(state=None, labels=None):
     """Refresh the tab strip's entries. `state` is (project edits, image edits) of the active tab."""
     if state is None:
         state = (_project_has_edits(), _images_have_edits())
@@ -2426,7 +3038,7 @@ def _strip_rebuild(state=None):
     _strip_items[:] = [
         (_keep(tab.tab_id), _keep(f"{label} *" if tab.draft_dirty or (tab is _active and dirty) else label),
          _keep(_tab_tooltip(tab, state)), tab.number)
-        for tab, label in _tab_labels(_tabs, limit=24)
+        for tab, label in (labels if labels is not None else _tab_labels(_tabs, limit=24))
     ] or [("NONE", "", "", 0)]
 
 
@@ -2437,6 +3049,8 @@ def _strip_enum_items(_self, _context):
 
 
 def _strip_enum_get(_self):
+    if _motion is not None:
+        return _motion.held
     shown = _drag.tab if _drag is not None else _active
     return shown.number if shown is not None and shown in _tabs else 0
 
@@ -2481,10 +3095,13 @@ class _HistoryStep:
 
     def execute(self, _context):
         try:
-            return {"FINISHED"} if _history_step(self._direction) else {"CANCELLED"}
+            if not _history_step(self._direction):
+                return {"CANCELLED"}
         except (OSError, RuntimeError) as error:
             self.report({"ERROR"}, str(error))
             return {"CANCELLED"}
+        _take_load_notice(self)
+        return {"FINISHED"}
 
 
 class PROJECT_TABS_OT_undo(_HistoryStep, Operator):
@@ -2531,6 +3148,28 @@ class PROJECT_TABS_OT_move(Operator):
         return {"FINISHED"}
 
 
+def _forgive_browser_updates():
+    """Scene updates while Project Tabs' file browser was open are no change.
+
+    Opening and closing the browser's window makes Blender evaluate the scene
+    again. Without this, a tab left untouched would count as touched and keep
+    a working copy for nothing. Real changes still show: as an undo step,
+    Blender's modified flag, or a different content signature.
+
+    Closing the window leaves the scene to be evaluated by the next pass of
+    Blender's main loop, which comes after the file is chosen; any `bpy.ops`
+    call made meanwhile evaluates it first. So it is evaluated here, before
+    the updates are forgiven."""
+    global _browse_baseline, _touched
+    baseline, _browse_baseline = _browse_baseline, None
+    if baseline != (_load_generation, True):
+        return
+    _evaluate_pending()
+    if (_touched
+            and not (_history_changed or _blender_modified() or _native_can(-1))):
+        _touched = False
+
+
 class PROJECT_TABS_OT_open(Operator):
     bl_idname = "project_tabs.open"
     bl_label = "Open Project in a Tab"
@@ -2551,14 +3190,21 @@ class PROJECT_TABS_OT_open(Operator):
         return _can_change(context)
 
     def invoke(self, context, _event):
+        global _browse_baseline
         if self.filepath or (self.directory and self.filename):
             return self.execute(context)
         if bpy.data.filepath:
             self.filepath = os.path.dirname(bpy.data.filepath) + os.sep
+        _browse_baseline = (_load_generation, _untouched_since_load())
         context.window_manager.fileselect_add(self)
         return {"RUNNING_MODAL"}
 
+    def cancel(self, _context):
+        global _browse_baseline
+        _browse_baseline = None
+
     def execute(self, _context):
+        _forgive_browser_updates()
         path = self.filepath
         if self.directory and self.filename:
             # The file picker can truncate its combined filepath. The
@@ -2684,6 +3330,25 @@ def _unregister_file_drop():
 
 def _close_tab(tab, prefer=None):
     """Remove a tab without saving it. Returns how many unavailable neighbors were skipped."""
+    if not (tab.draft_path and (tab.draft_dirty or tab.recovery_only)) or tab.declined:
+        return _finish_close(tab, prefer)
+    # A confirmed close must be durable even for a Conflict whose file stays
+    # on disk. If that fails, keep the tab and its working copy intact.
+    tab.declined = True
+    try:
+        try:
+            _sync_manifest(required=True)
+        except OSError as error:
+            raise RuntimeError(f"Could not close {tab.label}. {error}") from error
+        return _finish_close(tab, prefer)
+    finally:
+        tab.declined = False
+        if tab in _tabs:
+            # No neighbor could be opened or the write failed after rename.
+            _sync_manifest()
+
+
+def _finish_close(tab, prefer):
     if tab is not _active:
         _drop_view_reader(tab)
         _discard_states(tab.undo_states)
@@ -2793,11 +3458,14 @@ class PROJECT_TABS_OT_close(Operator):
             _begin_review([tab], "CLOSE", closing=tab)
             return {"FINISHED"}
         recovery = tab.recovery_only
+        loads_another = tab is _active
         try:
             skipped = _close_tab(tab)
         except RuntimeError as error:
             self.report({"ERROR"}, str(error))
             return {"CANCELLED"}
+        if loads_another:
+            _take_load_notice(self)
         if recovery:
             self.report({"INFO"}, "The recovery copy stays in the recovery folder.")
         if skipped:
@@ -2834,7 +3502,11 @@ class PROJECT_TABS_OT_close_others(_ProjectTransition, Operator):
             if _tab_unsaved(tab):
                 kept += 1
             else:
-                _close_tab(tab)
+                try:
+                    _close_tab(tab)
+                except RuntimeError as error:
+                    self.report({"WARNING"}, str(error))
+                    return {"CANCELLED"}
         if kept:
             self.report({"INFO"}, f"Kept {kept} tab{'s' if kept > 1 else ''} with unsaved changes open.")
         _redraw_topbar()
@@ -2955,10 +3627,12 @@ def _save_images():
     if not _images_have_edits():
         return
     try:
-        if bpy.ops.image.save_all_modified.poll():
-            bpy.ops.image.save_all_modified()
+        if not bpy.ops.image.save_all_modified.poll() or "FINISHED" not in bpy.ops.image.save_all_modified():
+            raise RuntimeError("Blender did not finish saving the modified images.")
+        if _images_have_edits():
+            raise RuntimeError("Save or pack the remaining modified images first.")
     except RuntimeError as error:
-        print(f"Project Tabs could not save every modified image: {error}")
+        raise RuntimeError(f"Image save incomplete. Nothing was closed. {error}") from error
 
 
 def _save_active(tab):
@@ -3015,7 +3689,7 @@ def _bring_forward(context, review, tab):
     if set_aside:
         review.pending.pop(0)
         raise RuntimeError(
-            f"{tab.label} changed on disk. Its unsaved state is kept as a Recovery tab beside the newer file."
+            f"{tab.label} changed on disk. Its unsaved state is kept as a Conflict tab beside the newer file."
         )
     if tab.draft_path:
         _check_draft(tab)
@@ -3036,6 +3710,7 @@ def _bring_forward(context, review, tab):
 
 def _review_step(context, review):
     global _review
+    _check_project_settings()
     if review.source != _review_source():
         raise RuntimeError("The active project changed. Nothing was closed.")
     if not _can_change(context):
@@ -3064,8 +3739,12 @@ def _review_step(context, review):
     if not review.pending:
         _review = None
         if review.then == "QUIT":
+            if any(tab not in review.declined for tab in _unsaved_tabs()):
+                raise RuntimeError("A project changed during save review. Check the edits before quitting.")
             _quit_now(context, review.declined)
         elif review.closing in _tabs:
+            if review.closing not in review.declined and _tab_unsaved(review.closing):
+                raise RuntimeError("The project changed during save review. Nothing was closed.")
             _close_tab(review.closing, prefer=review.origin)
         return None
 
@@ -3159,6 +3838,7 @@ class PROJECT_TABS_OT_save_as(Operator):
             path = bpy.path.ensure_ext(_project_path(path), ".blend")
             if not _native_path_fits(path + "@") or os.path.lexists(path) or os.path.lexists(path + "@"):
                 raise OSError("Choose a new .blend name that is not in use and fits Blender's path limit.")
+            _check_project_settings()
             _save_images()
             result = bpy.ops.wm.save_as_mainfile("EXEC_DEFAULT", filepath=path, relative_remap=True)
             if "FINISHED" not in result or not _same_path(_active.path, path) or _active.file_stamp is None:
@@ -3203,15 +3883,27 @@ def _quit_with_blender_prompt():
 
 def _quit_now(context, declined=()):
     global _reviewed_exit
+    _check_project_settings()
     # Blender drops pending asset catalog edits on quit, as on a file load.
     _save_catalogs(context)
     _keep_recovery_copy(context)
-    for tab in declined:
+    newly_declined = [tab for tab in declined if not tab.declined]
+    for tab in newly_declined:
         # The user chose Don't Save. The copy stays in the recovery folder for
         # a while, but the tab does not come back.
         tab.declined = True
-    _sync_manifest()
-    _reviewed_exit = "FINISHED" in bpy.ops.wm.quit_blender("EXEC_DEFAULT")
+    _reviewed_exit = False
+    try:
+        _sync_manifest()
+        result = bpy.ops.wm.quit_blender("EXEC_DEFAULT")
+        _reviewed_exit = "FINISHED" in result
+        return result
+    finally:
+        if not _reviewed_exit:
+            # The native operator cancelled or raised. These tabs remain open.
+            for tab in newly_declined:
+                tab.declined = False
+            _sync_manifest()
 
 
 class PROJECT_TABS_OT_quit(Operator):
@@ -3245,6 +3937,11 @@ class PROJECT_TABS_OT_quit(Operator):
             return {"CANCELLED"}
         if not _can_suspend() or _active is None:
             return bpy.ops.wm.quit_blender("INVOKE_DEFAULT")
+        try:
+            _check_project_settings()
+        except RuntimeError as error:
+            self.report({"WARNING"}, str(error))
+            return {"CANCELLED"}
         # The tab in front first, then the others from left to right.
         pending = _unsaved_tabs()
         if not pending:
@@ -3252,11 +3949,9 @@ class PROJECT_TABS_OT_quit(Operator):
                 # Nothing for Project Tabs to ask about. Blender still checks what
                 # only it can see, such as unsaved asset catalogs.
                 return _quit_with_blender_prompt()
-            _quit_now(context)
-            return {"FINISHED"}
+            return _quit_now(context)
         if self.action == "DISCARD":
-            _quit_now(context, pending)
-            return {"FINISHED"}
+            return _quit_now(context, pending)
         _begin_review(pending, "QUIT")
         _review.save_all = self.action == "SAVE"
         return {"FINISHED"}
@@ -3345,7 +4040,10 @@ def _prune_old_drafts():
             if not ended:
                 # Another Blender is still using it.
                 continue
-            if _read_manifest(folder) is not None:
+            data = _read_manifest(folder)
+            if os.path.lexists(os.path.join(folder, _MANIFEST_FILE)) and (
+                    data is None or data.get("closed") is not True):
+                # A damaged list cannot prove that these copies were reviewed.
                 continue
             with os.scandir(folder) as files:
                 newest = max((item.stat(follow_symlinks=False).st_mtime for item in files),
@@ -3363,10 +4061,9 @@ def _prune_old_drafts():
 
 @persistent
 def _on_exit(is_user_exit):
-    # Blender is closing and cannot be stopped from here, and its interface
-    # can no longer show anything. Keep a copy of the project in front and
-    # record which tabs hold unsaved work, so the next start reopens them.
-    # Blender disables add-ons right after this, which must not undo it.
+    # A hard crash skips exit_pre entirely. A False argument alone is not a
+    # crash signal: Blender also passes it for normal background jobs and
+    # failed command-line startup. Any orderly shutdown seals the list.
     global _exiting
     _exiting = True
     # Blender run from the command line (renders, scripts) ends this way too,
@@ -3384,7 +4081,7 @@ def _on_exit(is_user_exit):
             with context.temp_override(**override):
                 # Blender's own prompt asks about the project in front when it
                 # has unsaved changes. If Blender is closing anyway, the answer
-                # was Don't Save. Tabs nobody asked about come back next time.
+                # was Don't Save. Unreviewed copies stay available by hand.
                 asked = (is_user_exit and bpy.context.preferences.view.use_save_prompt
                          and _blender_sees_edits())
                 _keep_recovery_copy(bpy.context)
@@ -3397,17 +4094,16 @@ def _on_exit(is_user_exit):
             print(f"Project Tabs could not finish keeping tabs on exit: {error}")
     try:
         _cleanup_drafts()
-        _sync_manifest()
     except Exception as error:  # Never in the way of quitting.
         # Leftover working copies are pruned on a later start.
         print(f"Project Tabs could not tidy its working copies on exit: {error}")
+    finally:
+        _finish_manifest()
 
 
 # ---------------------------------------------------------------------------
-# Reopening tabs left with unsaved changes. Blender gives add-ons no way to
-# ask before its window closes, and a crash asks nothing at all. The working
-# copies of unsaved tabs are already on disk then, so the next start opens
-# them again as tabs, with their changes, and says so.
+# Automatic reopening requires an abandoned session, an explicitly open
+# list, and a surviving draft. A closed or undecidable list is manual only.
 
 
 def _left_sessions():
@@ -3431,7 +4127,7 @@ def _left_sessions():
         if not ended:
             continue
         data = _read_manifest(folder)
-        if data is None:
+        if data is None or data.get("closed") is not False or not data["tabs"]:
             _release_lock(lock)
             continue
         try:
@@ -3448,12 +4144,21 @@ def _entry_text(entry, key):
     return value if isinstance(value, str) and "\0" not in value else ""
 
 
+def _matches_record(stamp, entry, kind):
+    # Old manifests recorded only size and mtime. New ones can distinguish a
+    # replacement even if synchronization preserved both of those fields.
+    return (stamp is not None and stamp[2] == entry.get(kind + "_size")
+            and stamp[3] == entry.get(kind + "_mtime_ns")
+            and stamp[1] == entry.get(kind + "_ino", stamp[1])
+            and stamp[4] == entry.get(kind + "_ctime_ns", stamp[4]))
+
+
 def _take_left_draft(folder, entry):
     """Copy one working copy from an ended session into this one.
 
     Returns (path, stamp, verified, source_stamp) or None. A copy that is not the one the
     list names (another size, another time written) is still kept, but only
-    ever as a Recovery tab."""
+    ever as a Conflict tab."""
     name = _entry_text(entry, "draft")
     if not name or os.path.basename(name) != name or not name.endswith("_autosave.blend"):
         return None
@@ -3461,7 +4166,7 @@ def _take_left_draft(folder, entry):
     source_stamp = _file_stamp(source, follow_symlinks=False)
     if source_stamp is None:
         return None
-    verified = source_stamp[2] == entry.get("draft_size") and source_stamp[3] == entry.get("draft_mtime_ns")
+    verified = _matches_record(source_stamp, entry, "draft")
     _session_directory()
     prefix = _draft_prefix(Project(_entry_text(entry, "path")))
     fd, target = tempfile.mkstemp(prefix=prefix, suffix="_autosave.blend", dir=_draft_directory)
@@ -3489,7 +4194,7 @@ def _restored_file_stamp(path, entry):
     # and time written. Otherwise switching to the tab sets the copy aside
     # beside the newer file, as for any file changed on disk.
     info = _file_stamp(path)
-    if info is not None and (info[2], info[3]) == (entry.get("file_size"), entry.get("file_mtime_ns")):
+    if _matches_record(info, entry, "file"):
         return info
     return None
 
@@ -3501,6 +4206,7 @@ def _adopt_left_session(folder, data, notes, claimed, added):
     recovery list. Returns their paths and stamps, and whether any copy failed."""
     originals = []
     incomplete = False
+    taken_names = set()
     for entry in data["tabs"]:
         if not isinstance(entry, dict):
             continue
@@ -3508,18 +4214,35 @@ def _adopt_left_session(folder, data, notes, claimed, added):
         path = _project_path(path) if path and os.path.isabs(path) else ""
         if _entry_text(entry, "path") and not path:
             continue
+        name = _entry_text(entry, "draft")
+        if os.path.normcase(name) in taken_names:
+            # Older lists could name a provisional front tab twice.
+            continue
         taken = _take_left_draft(folder, entry)
         if taken is None:
-            name = _entry_text(entry, "draft")
             if name and os.path.basename(name) == name and name.endswith("_autosave.blend"):
-                incomplete = incomplete or _file_stamp(os.path.join(folder, name), follow_symlinks=False) is not None
+                incomplete = incomplete or os.path.lexists(os.path.join(folder, name))
             continue
         draft, stamp, verified, source_stamp = taken
-        originals.append((os.path.join(folder, _entry_text(entry, "draft")), source_stamp))
+        taken_names.add(os.path.normcase(name))
+        originals.append((os.path.join(folder, name), source_stamp))
         tab = Project(path, nickname=_entry_text(entry, "nickname")[:80], draft_path=draft, draft_stamp=stamp,
                       draft_dirty=True, recovery_only=bool(entry.get("recovery")) or not verified)
+        if verified:
+            if not path:
+                root = _entry_text(entry, "untitled_root")
+                if root and os.path.isabs(root) and "\x00" not in root:
+                    tab.untitled_root = os.path.normpath(root)
+            if isinstance(entry.get("autopack"), bool):
+                tab.autopack = entry["autopack"]
+            if isinstance(entry.get("draft_orphans"), list):
+                tab.draft_orphans = frozenset(
+                    tuple(item) for item in entry["draft_orphans"]
+                    if isinstance(item, list) and len(item) == 2 and item[0] in _datablock_collections()
+                    and isinstance(item[1], str) and "\x00" not in item[1]
+                )
         if not verified:
-            notes.append(f"{tab.label}: its copy was changed outside Project Tabs, so it is kept as a Recovery tab.")
+            notes.append(f"{tab.label}: its copy was changed outside Project Tabs, so it is kept as a Conflict tab.")
         if path:
             tab.file_stamp = _restored_file_stamp(path, entry)
             _visited_project_paths.add(path)
@@ -3539,19 +4262,42 @@ def _adopt_left_session(folder, data, notes, claimed, added):
                     added.append(("replace", existing, tab))
                     continue
                 tab.recovery_only = True
-                notes.append(f"{tab.label} is already open, so its unsaved copy is kept as a Recovery tab.")
+                notes.append(f"{tab.label} is already open, so its unsaved copy is kept as a Conflict tab.")
         _tabs.append(tab)
         added.append(("add", tab, tab))
     return originals, incomplete
 
 
+def _retire_transfers(folder, data, originals, incomplete):
+    """Retire only copies already published in our own durable list."""
+    if incomplete and not originals:
+        return
+    # Even if a file scanner prevents deleting a transferred draft, the old
+    # list must not offer it again after the user has closed the new tab.
+    content = None
+    if incomplete:
+        taken = {os.path.normcase(os.path.basename(path)) for path, _stamp in originals}
+        remaining = [entry for entry in data["tabs"] if isinstance(entry, dict)
+                     and os.path.normcase(_entry_text(entry, "draft")) not in taken]
+        content = json.dumps(dict(data, tabs=remaining), sort_keys=True, indent=1)
+    try:
+        _write_manifest(folder, content)
+    except OSError as error:
+        # The replacement is already safe. Retiring unchanged originals still
+        # prevents a stale list from restoring them twice.
+        print(f"Project Tabs could not update a previous session's list: {error}")
+    for path, stamp in originals:
+        _remove_if_unchanged(path, stamp)
+
+
 def _replace_front(existing, restored):
     """Open the unsaved copy of the project in front in place of its saved file. Returns the tab shown."""
     previous = (existing.draft_path, existing.draft_stamp, existing.draft_dirty,
-                existing.draft_orphans, existing.file_stamp)
+                existing.draft_orphans, existing.file_stamp, existing.autopack)
     generation = _load_generation
     existing.draft_path, existing.draft_stamp = restored.draft_path, restored.draft_stamp
-    existing.draft_dirty, existing.draft_orphans = True, frozenset()
+    existing.draft_dirty, existing.draft_orphans = True, restored.draft_orphans
+    existing.autopack = restored.autopack
     existing.file_stamp = restored.file_stamp
     try:
         if existing.file_stamp is None:
@@ -3566,7 +4312,7 @@ def _replace_front(existing, restored):
             # Blender loaded it after all. The tab holds the copy.
             return existing
         (existing.draft_path, existing.draft_stamp, existing.draft_dirty,
-         existing.draft_orphans, existing.file_stamp) = previous
+         existing.draft_orphans, existing.file_stamp, existing.autopack) = previous
         restored.recovery_only = True
         if restored not in _tabs:
             _tabs.append(restored)
@@ -3594,24 +4340,15 @@ def _reopen_left_tabs(context):
     if not sessions:
         return None
     override = _main_window_override(context) or {}
-    added, notes, claimed, crashed = [], [], set(), False
+    added, notes, claimed = [], [], set()
     with context.temp_override(**override):
         for _written, folder, data, lock in sessions:
             first_added = len(added)
             previous_claimed = claimed.copy()
             try:
-                crashed = crashed or not data.get("closed")
                 originals, incomplete = _adopt_left_session(folder, data, notes, claimed, added)
                 # This session now lists the tabs. The old list goes after.
                 _sync_manifest(required=True)
-                for path, stamp in originals:
-                    _remove_if_unchanged(path, stamp)
-                if not incomplete and all(not os.path.lexists(path) for path, _stamp in originals):
-                    try:
-                        os.unlink(os.path.join(folder, _MANIFEST_FILE))
-                        _sync_directory(folder)
-                    except OSError:
-                        pass
             except Exception as error:
                 # One damaged session must not keep the others from coming back.
                 # The source copies are still listed in their old session.
@@ -3623,6 +4360,8 @@ def _reopen_left_tabs(context):
                 del added[first_added:]
                 claimed = previous_claimed
                 print(f"Project Tabs could not reopen tabs from {folder}: {error}")
+            else:
+                _retire_transfers(folder, data, originals, incomplete)
             finally:
                 _release_lock(lock)
             _remove_empty_session(folder)
@@ -3634,6 +4373,9 @@ def _reopen_left_tabs(context):
                     tab = _replace_front(existing, restored)
                     if tab is not restored and restored in _tabs:
                         _tabs.remove(restored)
+                    notice = _take_load_notice()
+                    if notice:
+                        notes.append(notice)
                 except Exception as error:
                     # Keep the copy reachable whatever went wrong.
                     print(f"Project Tabs kept the unsaved copy of {tab.label} apart: {error}")
@@ -3642,21 +4384,19 @@ def _reopen_left_tabs(context):
                         _tabs.append(tab)
             shown.append(tab)
         _sync_manifest()
-        _redraw_topbar()
+        _redraw_every_topbar()
         if shown:
             names = [f"   •  {tab.label}" for tab in shown[:12]]
             if len(shown) > 12:
                 names.append(f"   …  and {len(shown) - 12} more")
-            first = ("Blender did not close normally. These tabs had unsaved changes:" if crashed
-                     else "These tabs had unsaved changes when Blender last closed:")
-            lines = [first, *names, ""]
+            lines = ["Blender did not close normally. These tabs had unsaved changes:", *names, ""]
             lines.extend(_message_lines(
                 "They are open again with their changes as of your last tab switch. Save them, "
                 "or close them without saving to let the changes go."
             ))
             if any(tab.recovery_only for tab in shown):
                 lines.extend(_message_lines(
-                    "A Recovery tab holds a copy kept apart from its project file. Its tooltip says how to open it."
+                    "A Conflict tab holds a copy kept apart from its project file. Its tooltip says how to open it."
                 ))
             for note in notes:
                 lines.extend(_message_lines(note))
@@ -3813,7 +4553,10 @@ def _tab_labels(tabs, limit=None):
     counts = Counter(names)
     used = set(names)
     numbers = Counter()
-    for tab, name in zip(tabs, names):
+    # Allocate duplicate suffixes by immutable creation number so that
+    # dragging identically named files never swaps their visible identities.
+    labels = {}
+    for tab, name in sorted(zip(tabs, names), key=lambda pair: pair[0].number):
         if counts[name] > 1:
             while True:
                 numbers[name] += 1
@@ -3823,9 +4566,9 @@ def _tab_labels(tabs, limit=None):
                 if label not in used:
                     break
             used.add(label)
-            yield tab, label
-        else:
-            yield tab, name
+            labels[tab.number] = label
+    for tab, name in zip(tabs, names):
+        yield tab, labels.get(tab.number, name)
 
 
 def _tab_button(layout, tab, label, active_dirty, **style):
@@ -3902,6 +4645,39 @@ def _visible_tab_count(context):
     return 2
 
 
+def _strip_bounds(context):
+    count = min(len(_tabs), _visible_tab_count(context))
+    if _strip_anchor is not None:
+        active, start, order = _strip_anchor
+        if (_active.number == active and count == len(order)
+                and order == tuple(t.number for t in _tabs[start:start + count])):
+            return start, count
+    return max(0, min(_tabs.index(_active) - count // 2, len(_tabs) - count)), count
+
+
+def _moving_buttons(row, context, visible, motion):
+    # Keep the same native buttons, fonts, and theme. Build only their visible
+    # portions so that the held tab can move continuously over its neighbors.
+    unit = _tab_motion.widget_unit(context.preferences.system)
+    width = int(_TAB_UNITS * unit)
+    lookup = {tab.number: tab for tab in visible}
+
+    def space(pixels):
+        if pixels > 0:
+            gap = row.row(align=True)
+            # Blender truncates to whole pixels. The fraction protects against
+            # float roundoff without shifting the Add button by even one pixel.
+            gap.ui_units_x = (pixels + .1) / unit
+            gap.separator(factor=1.0)
+
+    end = 0
+    for left, right, number in motion.spans(width, time.monotonic()):
+        space(left - end)
+        yield lookup[number], motion.titles[number], (right - left + .1) / unit
+        end = right
+    space(width * len(visible) - end)
+
+
 def _draw_topbar(self, context):
     global _strip_window
     if context.region.alignment == "RIGHT" or _active is None or _active not in _tabs:
@@ -3910,28 +4686,30 @@ def _draw_topbar(self, context):
     layout = self.layout
     row = layout.row(align=True)
     row.operator_context = "INVOKE_DEFAULT"
-    tabs = list(_tab_labels(_tabs, limit=24))
     if _drag is not None:
         # The strip holds still while a tab is being dragged.
         start, count = _drag.first, _drag.last - _drag.first + 1
     else:
-        count = min(len(tabs), _visible_tab_count(context))
-        start = max(0, min(_tabs.index(_active) - count // 2, len(tabs) - count))
+        start, count = _strip_bounds(context)
         _strip_window = (start, count)
     # The menu button shows the total when some tabs do not fit.
-    row.menu(PROJECT_TABS_MT_tabs.bl_idname, text=str(len(tabs)) if count < len(tabs) else "", icon="COLLAPSEMENU")
+    row.menu(PROJECT_TABS_MT_tabs.bl_idname, text=str(len(_tabs)) if count < len(_tabs) else "", icon="COLLAPSEMENU")
     manager = context.window_manager
     strip = "project_tabs_strip_b" if _strip_flip else "project_tabs_strip_a"
-    state = (_project_has_edits(), _images_have_edits())
-    dirty = state[0] or state[1]
-    _strip_rebuild(state)
-    for tab, label in tabs[start:start + count]:
+    visible = _tabs[start:start + count]
+    moving = (_motion is not None and _motion.region == context.region
+              and _motion.order == tuple(t.number for t in visible))
+    if moving:
+        buttons = _moving_buttons(row, context, visible, _motion)
+    else:
+        _strip_rebuild()
+        buttons = ((tab, entry[1], _TAB_UNITS) for tab, entry in zip(visible, _strip_items[start:start + count]))
+    for tab, title, units in buttons:
         item = row.row(align=True)
-        item.ui_units_x = _TAB_UNITS
+        item.ui_units_x = units
         item.context_string_set(_TAB_CONTEXT, tab.tab_id)
-        unsaved = tab.draft_dirty or (tab is _active and dirty)
-        item.prop_enum(manager, strip, tab.tab_id, text=f"{label} *" if unsaved else label, translate=False)
-        if tab is _active and _drag is None:
+        item.prop_enum(manager, strip, tab.tab_id, text=title if units >= 1.6 else " ", translate=False)
+        if tab is _active and ((_drag is None and not moving) or (moving and tab.number == _motion.held)):
             # One close button, on the tab in front. Other tabs close from
             # their right-click menu.
             item.operator(PROJECT_TABS_OT_close.bl_idname, text="", icon="X").tab_id = tab.tab_id
@@ -3945,6 +4723,13 @@ def _draw_topbar(self, context):
 class PROJECT_TABS_preferences(AddonPreferences):
     bl_idname = __package__
 
+    slide_ms: IntProperty(
+        name="Tab Slide Time (ms)",
+        description="How long other tabs slide aside and a dropped tab settles into place. "
+                    "Set to 0 for instant reordering",
+        default=_SLIDE_MS, min=0, max=400, soft_max=250, step=5,
+    )
+
     undo_steps: IntProperty(
         name="Undo Steps Kept per Tab",
         description="How many undo steps stay available with Ctrl+Z after switching away from a tab "
@@ -3952,23 +4737,27 @@ class PROJECT_TABS_preferences(AddonPreferences):
         default=_UNDO_STEPS, min=0, max=32,
     )
     undo_seconds: FloatProperty(
-        name="Time Allowed",
-        description="Stop keeping undo steps once this much time has gone into a switch. "
-                    "Projects that are slow to save keep fewer steps",
-        default=_UNDO_SECONDS, min=0.0, max=60.0, step=50, precision=1, subtype="TIME_ABSOLUTE",
+        name="Save Time Target",
+        description="Time target for the working copy and undo history together. "
+                    "With undo enabled, the newest step is kept even if it takes longer. "
+                    "Loading the next project takes additional time",
+        default=_UNDO_SECONDS, min=0.0, max=60.0, step=5, precision=2, subtype="TIME_ABSOLUTE",
     )
 
     def draw(self, _context):
         column = self.layout.column()
+        column.prop(self, "slide_ms")
+        column.separator()
         column.label(text="Blender forgets its undo history when another project loads.")
         column.label(text="Project Tabs keeps the last steps of each tab so Ctrl+Z still works after a switch.")
         row = column.row()
         row.prop(self, "undo_steps")
         row.prop(self, "undo_seconds")
+        column.label(text="Lower the target for faster switches. Set steps to 0 to skip cross-tab undo.")
         column.separator()
         column.label(text="Background tabs keep their unsaved changes in a private recovery folder.")
-        column.label(text="Tabs left with unsaved changes when Blender closes open again at the next start.")
-        column.label(text=f"Other leftover copies are removed after {_DRAFT_RETENTION_DAYS} days.")
+        column.label(text="Unsaved tabs reopen automatically only after an interrupted session.")
+        column.label(text=f"After a normal exit, remaining copies are available manually for {_DRAFT_RETENTION_DAYS} days.")
         column.operator(PROJECT_TABS_OT_draft_folder.bl_idname, icon="RECOVER_LAST")
 
 
@@ -4020,7 +4809,7 @@ def register():
     if _can_suspend():
         bpy.app.handlers.exit_pre.append(_on_exit)
         if not bpy.app.background:
-            # Tabs a closed or crashed Blender left with unsaved changes.
+            # Only interrupted sessions with unsaved working copies.
             bpy.app.timers.register(_restore_left_tabs, first_interval=0.5, persistent=True)
     if hasattr(bpy.data, "filepath"):
         _initialize()
@@ -4031,14 +4820,25 @@ def register():
 
 def unregister():
     global _active, _recovered, _history_changed, _legacy_view_request
-    global _drag, _grabbing, _pressed_tab, _exiting
+    global _drag, _grabbing, _pressed_tab, _exiting, _strip_anchor
+    global _loading_flags, _browse_baseline, _geometry_changed, _settled_signature
 
+    _loading_flags = _browse_baseline = None
+    _color_notices.clear()
+    _clear_load_notice()
+    _stop_motion()
+    _strip_anchor = None
     _drag, _grabbing, _pressed_tab = None, False, ""
     # Disabled, updated, or Blender is closing: tabs listed from here on were
     # left in an orderly way, not by a crash.
     _exiting = True
-    bpy.types.UI_MT_button_context_menu.remove(_draw_tab_context_menu)
-    bpy.types.TOPBAR_HT_upper_bar.remove(_draw_topbar)
+    _finish_manifest()
+    # Blender unloads its own menus when it quits. Should they already be gone,
+    # the rest of this clean-up still has to run.
+    for menu, draw in (("UI_MT_button_context_menu", _draw_tab_context_menu), ("TOPBAR_HT_upper_bar", _draw_topbar)):
+        menu = getattr(bpy.types, menu, None)
+        if menu is not None:
+            menu.remove(draw)
     _unregister_file_drop()
     _unregister_keys()
     if hasattr(bpy.app.handlers, "exit_pre") and _on_exit in bpy.app.handlers.exit_pre:
@@ -4057,10 +4857,15 @@ def unregister():
     bpy.app.handlers.frame_change_post.remove(_mark_touched)
     del bpy.types.WindowManager.project_tabs_strip_a
     del bpy.types.WindowManager.project_tabs_strip_b
+    # Blender no longer borrows strings from these dynamic enum properties.
+    _strip_items.clear()
+    _strings.clear()
     for cls in reversed(_CLASSES):
         bpy.utils.unregister_class(cls)
     _cleanup_drafts()
     _stash_session()
+    _geometry_changed = False
+    _settled_signature = None
     _tabs.clear()
     _active = None
     _recovered = False

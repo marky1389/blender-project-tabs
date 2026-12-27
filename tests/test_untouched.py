@@ -80,6 +80,11 @@ def round_trip(label, tab, change, verify):
     kept = verify()
     check(f"{label}: noticed, written, and still there after switching back", caught and written and kept,
           (caught, written, kept, writes))
+    # A normal blend save alone leaves edited image pixels unsaved.
+    for image in bpy.data.images:
+        if image.is_dirty:
+            image.pack()
+            assert not image.is_dirty
     bpy.ops.wm.save_mainfile()   # start the next case from a saved state
 
 ob = lambda: bpy.data.objects["Cube"]

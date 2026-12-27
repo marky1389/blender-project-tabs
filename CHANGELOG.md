@@ -3,6 +3,60 @@
 All notable changes to Project Tabs for Blender, starting from the original
 version 1.2.1.
 
+## 1.8.2
+
+- Keep repeated paint strokes on the same image and paint buffers in
+  Untitled drafts. Pause close or quit if saving an image fails or further
+  edits arrive during a save.
+- Separate camera and shading settings across active and hidden workspace
+  views. Rebind text and image editors within the newly loaded file. Keep
+  duplicate filenames identifiable when dragging.
+- Handle rapid switches and edits made immediately after a load. Recognize
+  common direct changes to meshes, transforms, texts, cameras and properties
+  even if a script skips Blender's Undo system.
+- Keep the writer's identity when saving over a clean open tab. Keep a
+  displaced dirty copy as a conflict. Check file and draft identities when
+  restoring a session, even if a replacement preserves size and timestamp.
+- Recover from interrupted native history replay. Preserve the current
+  position on failed history writes and prevent stale Undo and Redo from
+  crossing over to a replacement file.
+- Integrate Blender project and Auto Pack support from the 5.3 development
+  branch. Keep Untitled tabs in their original project and guard unsaved
+  project configurations. Limit temporary link cleanup to verified aliases.
+- Retain Auto Pack and the list of temporary fake users in recovery metadata.
+
+## 1.8.1
+
+- Drag a tab continuously in the top bar. Other tabs slide aside and a
+  released tab eases into place. Escape and right-click animate back.
+- Adjust Tab Slide Time in the add-on preferences. The default is 140 ms.
+  Set it to zero for immediate slot changes.
+- Keep the drop position stable when other tabs are hidden. Use Blender's
+  UI scale and pixel width for tracking. Handle a rapid drag even when
+  pointer motion first arrives with the release.
+- Redraw the moving header while motion is in progress. Stop the timer
+  during a stationary hold, after settling and on interruption.
+
+## 1.8.0
+
+- Separate viewport state by tab and screen, including inactive workspaces,
+  split views, local cameras, zoom, pan, clip settings and camera locking.
+  Protect navigation from late first-open results. Keep the original saved
+  camera available if an edit creates a draft before the first view arrives.
+- Remove the 250 ms first-visit wait. Limit the background view reader to
+  one process and release it on failed opens, close and shutdown.
+- Default to a 0.20 s save target, including the working copy and native
+  undo costs. Preserve the newest available undo when history is enabled.
+  Avoid joining history across a failed capture.
+- Read image edit flags in bulk for large image lists. Reuse tab labels
+  during redraw and release dynamic enum strings on disable.
+- Reopen unsaved drafts automatically only after an interrupted session.
+  Keep normal-exit copies available by hand for 30 days. Label file conflicts
+  separately, remove closed tabs from the recovery list before deleting
+  their copies and restore eligibility when quitting fails.
+- Avoid rewriting an unchanged draft list just because focus moved.
+  Deduplicate transferred copies and retry only unfinished transfers.
+
 ## 1.7.1
 
 - Check compatibility with Blender 5.3 and retain the Blender 5.2 workflow.

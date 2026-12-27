@@ -125,7 +125,7 @@ try:
         stamp, original = pt._file_stamp(str(draft), follow_symlinks=False), pt._file_stamp(str(project))
         saved.append({"path": str(project), "draft": draft.name, "draft_size": stamp[2],
                       "draft_mtime_ns": stamp[3], "file_size": original[2], "file_mtime_ns": original[3]})
-    data = {"format": 1, "closed": True, "tabs": saved}
+    data = {"format": 1, "closed": False, "tabs": saved}
     (old / pt._MANIFEST_FILE).write_text(json.dumps(data))
     old_list = (old / pt._MANIFEST_FILE).read_bytes()
     old_hashes = [digest(old / entry["draft"]) for entry in saved]
@@ -174,6 +174,7 @@ try:
     check("partial startup adoption restores the front copy without duplicates", pt._tabs == [front] and value() == 31.0 and front.draft_dirty)
     check("partial startup adoption keeps the untransferred source and its list", (old / saved[1]["draft"]).is_file()
           and digest(old / saved[1]["draft"]) == old_hashes[1] and (old / pt._MANIFEST_FILE).is_file())
+    check("only the untransferred draft remains eligible for retry", listed(old)["tabs"] == [saved[1]])
     check("the completed source was retired only after publication", retired == [old / saved[0]["draft"]])
     with patch.object(pt, "_left_sessions", return_value=session):
         pt._reopen_left_tabs(bpy.context)

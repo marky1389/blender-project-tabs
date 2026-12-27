@@ -1,5 +1,6 @@
-"""Headless run: tabs left with unsaved changes come back at the next start, and nothing is lost on the way."""
+"""Only abandoned sessions with outstanding drafts reopen. Orderly exits leave manual copies."""
 import os, sys, tempfile, hashlib, json, time, types, shutil
+from unittest.mock import patch as mock_patch
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import bpy
 bpy.ops.wm.read_factory_settings(use_empty=False)
@@ -92,16 +93,39 @@ check("a new Blender starts with one tab", labels() == ["Untitled"], labels())
 ended, lock = pt._session_owner_gone(session); pt._release_lock(lock)
 check("the session that closed is no longer locked", ended and lock is not None)
 notices.clear(); restore_now()
-check("the unsaved tabs are open again", labels() == ["Untitled", "alpha*", "beta*", "Untitled*"], labels())
+check("a clean window close never reopens background tabs or shows a dialog", labels() == ["Untitled"] and not notices)
+pt._prune_old_drafts()
+check("normal window close preserves unreviewed copies for manual use",
+      all(os.path.isfile(os.path.join(session, e["draft"])) for e in data["tabs"]) and listed(session) == data)
+
+# Disable, update and re-enable in the same process. A subsequent crash must
+# restore this session, even when a normal session contains the same projects.
+for p in (A, B, C): bpy.ops.project_tabs.open(filepath=p)
+tabA, tabB, tabC = pt._tabs
+bpy.ops.project_tabs.switch(tab_id=tabA.tab_id); touch(11.0)
+bpy.ops.project_tabs.switch(tab_id=tabB.tab_id); touch(12.0)
+bpy.ops.project_tabs.new(); touch(13.0)
+bpy.ops.project_tabs.switch(tab_id=tabC.tab_id)
+session = pt._draft_directory
+pt.unregister()
+check("disabling the add-on seals the list", listed(session)["closed"] is True)
+pt.register(); patch()
+check("re-enabling keeps live tabs and rearms recovery immediately",
+      labels() == ["alpha*", "beta*", "gamma", "Untitled*"] and listed(session)["closed"] is False)
+new_process(crash=True)
+notices.clear(); restore_now()
+check("the interrupted session's unsaved tabs are open again", labels() == ["Untitled", "alpha*", "beta*", "Untitled*"], labels())
 check("one message says so, inside Blender", len(notices) == 1 and notices[0].title == "Unsaved Tabs Reopened"
-      and not notices[0].question and any("when Blender last closed" in line for line in notices[0].lines), [n.lines for n in notices])
+      and not notices[0].question and any("did not close normally" in line for line in notices[0].lines), [n.lines for n in notices])
 check("their copies moved into the new session, and the emptied old session folder is gone",
       all(os.path.dirname(t.draft_path) == pt._draft_directory for t in pt._tabs[1:]) and not os.path.exists(session))
 check("the new session lists them, in case this Blender ends too", sorted(e["path"] for e in listed()["tabs"]) == ["", A, B])
 tabA, tabB, tabU = pt._tabs[1:]
 bpy.ops.project_tabs.switch(tab_id=tabA.tab_id)
 check("a reopened tab opens at its own path with its unsaved changes", bpy.data.filepath == A and x() == 11.0 and pt._tab_unsaved(tabA))
-bpy.ops.project_tabs.switch(tab_id=tabU.tab_id)
+with mock_patch.object(pt, "_fsync", wraps=pt._fsync) as flushed:
+    bpy.ops.project_tabs.switch(tab_id=tabU.tab_id)
+    check("switching between unchanged drafts does not flush a new list", flushed.call_count == 0, flushed.call_count)
 check("an Untitled one stays Untitled, with its changes", bpy.data.filepath == "" and x() == 13.0)
 bpy.ops.project_tabs.switch(tab_id=tabB.tab_id)
 check("still nothing was written to any project file", (sha(A), sha(B), sha(C)) == hashes and x() == 12.0)
@@ -114,7 +138,8 @@ check("saving a reopened tab writes it and takes it off the list",
 # --- 2. a crash: nothing runs at exit, the list on disk is all there is -------------------
 bpy.ops.project_tabs.switch(tab_id=tabA.tab_id); touch(21.0)
 bpy.ops.project_tabs.switch(tab_id=tabB.tab_id)
-check("the list follows each switch", {e["path"]: e["front"] for e in listed()["tabs"]} == {"": False, A: False}, listed())
+check("the list follows unsaved drafts independently of focus",
+      sorted(e["path"] for e in listed()["tabs"]) == ["", A] and not any("front" in e for e in listed()["tabs"]), listed())
 crashed = pt._draft_directory
 new_process(crash=True)
 notices.clear(); restore_now()
@@ -164,26 +189,23 @@ data = listed()
 check("the tab Blender asked about is not listed; the one behind it, never asked about, is",
       [e["path"] for e in data["tabs"]] == [A], data)
 new_process(); notices.clear(); restore_now()
-check("only the tab nobody asked about comes back", [t.label for t in pt._tabs] == ["Untitled", "alpha"], labels())
-bpy.ops.project_tabs.close(tab_id=pt._find(A).tab_id, action="DISCARD")
+check("neither tab reopens after a normal exit", labels() == ["Untitled"] and not notices, labels())
 
 # --- 5. the same project already open at the next start ----------------------------------
 bpy.ops.project_tabs.open(filepath=C); touch(41.0)
 bpy.ops.project_tabs.open(filepath=A)
-pt._on_exit(True)
-new_process()
+new_process(crash=True)
 bpy.ops.wm.open_mainfile(filepath=C)    # e.g. Blender started by double-clicking gamma.blend
 check("Blender opened gamma from its file", labels() == ["gamma"] and x() == 3.0, labels())
 notices.clear(); restore_now()
 check("the unsaved version opens in its place, as one tab", labels() == ["gamma*"] and x() == 41.0 and bpy.data.filepath == C, labels())
 touch(42.0); bpy.ops.project_tabs.open(filepath=A)      # gamma unsaved again, behind alpha
-pt._on_exit(True)
-new_process()
+new_process(crash=True)
 bpy.ops.wm.open_mainfile(filepath=C); touch(44.0)   # this time the open project is changed before the tabs return
 notices.clear(); restore_now()
-check("if the open project has changes of its own, the copy is kept beside it as a Recovery tab",
-      labels() == ["gamma*", "Recovery · gamma"] and x() == 44.0 and notices, (labels(), x(), [n.lines for n in notices]))
-check("...and the message explains Recovery tabs", any("Recovery tab" in line for line in notices[0].lines))
+check("if the open project has changes of its own, the copy is kept beside it as a Conflict tab",
+      labels() == ["gamma*", "Conflict · gamma"] and x() == 44.0 and notices, (labels(), x(), [n.lines for n in notices]))
+check("...and the message explains Conflict tabs", any("Conflict tab" in line for line in notices[0].lines))
 for t in list(pt._tabs):
     if t.recovery_only: bpy.ops.project_tabs.close(tab_id=t.tab_id)
 bpy.ops.wm.save_mainfile(); native_dirty[0] = False
@@ -192,8 +214,7 @@ hashes = sha(A), sha(B), sha(C)
 # --- 6. the project file changed while Blender was closed --------------------------------
 bpy.ops.project_tabs.open(filepath=A); touch(51.0)
 bpy.ops.project_tabs.open(filepath=B)
-pt._on_exit(True)
-new_process()
+new_process(crash=True)
 time.sleep(0.01); shutil.copy(C, A); newer = sha(A)      # a sync tool brings a newer alpha.blend
 notices.clear(); restore_now()
 tabA = pt._find(A)
@@ -208,11 +229,12 @@ for t in list(pt._tabs):
 # --- 7. another Blender still running, or claiming the same session ----------------------
 bpy.ops.project_tabs.open(filepath=B); touch(61.0)
 bpy.ops.project_tabs.open(filepath=C)
-pt._on_exit(True)
 held = pt._draft_directory
+live_list = listed(held)
 other = pt._session_lock      # this "Blender" keeps running: its lock stays held
 pt._session_lock = None
 pt.unregister(); sys.modules.pop(pt._SESSION_KEY, None)
+with open(os.path.join(held, pt._MANIFEST_FILE), "w") as stream: json.dump(live_list, stream)
 pt._draft_directory = ""; pt._manifest_written = None; pt._reviewed_exit = False; pt._exiting = False
 pt._tabs.clear(); pt._active = None
 bpy.ops.wm.read_factory_settings(use_empty=False); pt.register(); patch()
@@ -231,15 +253,18 @@ past = time.time() - 40 * 86400
 waiting = os.path.join(root, "session-waiting"); os.makedirs(waiting)
 draft = os.path.join(waiting, "beta-x_autosave.blend"); shutil.copy(B, draft); os.utime(draft, (past, past))
 st = os.stat(draft)
-json.dump({"format": 1, "pid": 0, "closed": True, "tabs": [{"path": B, "nickname": "", "draft": os.path.basename(draft),
+json.dump({"format": 1, "pid": 0, "closed": False, "tabs": [{"path": B, "nickname": "", "draft": os.path.basename(draft),
            "draft_size": st.st_size, "draft_mtime_ns": st.st_mtime_ns, "file_size": None, "file_mtime_ns": None,
            "recovery": False, "front": False}]}, open(os.path.join(waiting, pt._MANIFEST_FILE), "w"))
 old = os.path.join(root, "session-old"); os.makedirs(old); shutil.copy(B, os.path.join(old, "x_autosave.blend"))
-for folder in (waiting, old):
+closed = os.path.join(root, "session-closed"); shutil.copytree(waiting, closed)
+with open(os.path.join(closed, pt._MANIFEST_FILE), "w") as stream: json.dump(dict(listed(waiting), closed=True), stream)
+for folder in (waiting, old, closed):
     for name in os.listdir(folder): os.utime(os.path.join(folder, name), (past, past))
     os.utime(folder, (past, past))
 pt._prune_old_drafts()
 check("an old session with nothing to reopen is pruned after 30 days", not os.path.exists(old))
+check("normal-exit manual backups expire after the same retention interval", not os.path.exists(closed))
 check("an old session with tabs to reopen is kept, however old", os.path.isfile(draft))
 notices.clear(); restore_now()
 tabB = pt._find(B)
@@ -251,7 +276,7 @@ bpy.ops.project_tabs.close(tab_id=tabB.tab_id, action="DISCARD")
 bad = os.path.join(root, "session-bad"); os.makedirs(bad)
 open(os.path.join(bad, pt._MANIFEST_FILE), "w").write("{not json")
 evil = os.path.join(root, "session-evil"); os.makedirs(evil)
-json.dump({"format": 1, "closed": True, "tabs": [
+json.dump({"format": 1, "closed": False, "tabs": [
     {"path": B, "draft": "../../" + os.path.basename(A), "draft_size": 1, "draft_mtime_ns": 1},
     {"path": "relative.blend", "draft": "x_autosave.blend", "draft_size": 1, "draft_mtime_ns": 1},
     "not an entry", {"path": B, "draft": "missing_autosave.blend", "draft_size": 5, "draft_mtime_ns": 5}]},
@@ -261,15 +286,75 @@ notices.clear(); restore_now()
 check("a broken or tampered list opens nothing and touches no other file", len(pt._tabs) == n and sha(A) == before and not notices)
 changed = os.path.join(root, "session-changed"); os.makedirs(changed)
 draft = os.path.join(changed, "beta-y_autosave.blend"); shutil.copy(B, draft)
-json.dump({"format": 1, "closed": True, "tabs": [{"path": B, "draft": os.path.basename(draft), "draft_size": 1, "draft_mtime_ns": 1}]},
+json.dump({"format": 1, "closed": False, "tabs": [{"path": B, "draft": os.path.basename(draft), "draft_size": 1, "draft_mtime_ns": 1}]},
           open(os.path.join(changed, pt._MANIFEST_FILE), "w"))
-notices.clear(); restore_now()
+# An older list could name the same draft twice. Ambiguous shutdown fields
+# are not evidence of a crash, even if a valid working copy exists.
+data = listed(changed)
+for number, flag in enumerate((None, 0, "false")):
+    uncertain = os.path.join(root, f"session-uncertain-{number}")
+    shutil.copytree(changed, uncertain)
+    unknown = dict(data, closed=flag)
+    if flag is None: del unknown["closed"]
+    with open(os.path.join(uncertain, pt._MANIFEST_FILE), "w") as stream: json.dump(unknown, stream)
+data["tabs"] *= 2
+with open(os.path.join(changed, pt._MANIFEST_FILE), "w") as stream: json.dump(data, stream)
+notices.clear()
+real_unlink = os.unlink
+def keep_source(path, *args, **kwargs):
+    if path == draft:
+        raise PermissionError("another process has that draft open")
+    return real_unlink(path, *args, **kwargs)
+with mock_patch.object(pt.os, "unlink", side_effect=keep_source):
+    restore_now()
 kept = [t for t in pt._tabs if t.recovery_only]
-check("a copy changed by something else comes back only as a Recovery tab, never as the project",
+check("a copy changed by something else comes back only as a Conflict tab, never as the project",
       len(kept) == 1 and kept[0].path == B and os.path.isfile(kept[0].draft_path) and notices
       and any("changed outside Project Tabs" in line for line in notices[0].lines), [n.lines for n in notices])
+check("a duplicate record restores once and an undeletable old copy becomes manual only",
+      os.path.exists(draft) and listed(changed) is None)
+check("missing or ambiguous shutdown flags never trigger automatic restoration",
+      all(listed(os.path.join(root, f"session-uncertain-{number}")) is not None for number in range(3)))
+def deny_list_removal(path, *args, **kwargs):
+    if os.path.basename(path) == pt._MANIFEST_FILE:
+        raise PermissionError("cannot retire the list")
+    return real_unlink(path, *args, **kwargs)
+with mock_patch.object(pt.os, "unlink", side_effect=deny_list_removal):
+    try:
+        pt._close_tab(kept[0])
+    except RuntimeError as error:
+        check("a failed close leaves the tab, its draft and its entry available for retry",
+              "Could not close" in str(error) and kept[0] in pt._tabs and not kept[0].declined
+              and os.path.isfile(kept[0].draft_path) and len(listed()["tabs"]) == 1)
+    else:
+        raise AssertionError("closed a tab while its recovery list could not be updated")
 bpy.ops.project_tabs.close(tab_id=kept[0].tab_id)
-check("closing that Recovery tab keeps the copy in the recovery folder", os.path.isfile(kept[0].draft_path))
+check("closing that Conflict tab keeps the copy in the recovery folder", os.path.isfile(kept[0].draft_path))
+new_process(crash=True); notices.clear(); restore_now()
+check("a crash after a confirmed close cannot resurrect old or new copies", labels() == ["Untitled"] and not notices)
+
+# A background job finishes normally with exit_pre(False). Even an injected
+# disk-full error writing closed=true must not turn it into a crash.
+bpy.ops.project_tabs.open(filepath=A); touch(79.0)
+bpy.ops.project_tabs.open(filepath=B)
+session = pt._draft_directory
+manual = pt._find(A).draft_path
+def cancelled(mode):
+    assert mode == "EXEC_DEFAULT" and listed(session) is None
+    return {"CANCELLED"}
+fake_bpy = types.SimpleNamespace(app=bpy.app, data=bpy.data, ops=types.SimpleNamespace(wm=types.SimpleNamespace(quit_blender=cancelled)))
+with mock_patch.object(pt, "bpy", fake_bpy), mock_patch.object(pt, "_save_catalogs"), mock_patch.object(pt, "_keep_recovery_copy"):
+    result = pt._quit_now(bpy.context, [pt._find(A)])
+check("if native quit is cancelled, recovery is rearmed for the still-open tabs",
+      result == {"CANCELLED"} and not pt._find(A).declined and listed(session)["tabs"][0]["path"] == A)
+with mock_patch.object(pt.os, "replace", side_effect=OSError("no space left to publish the list")):
+    pt._on_exit(False)
+    check("failed clean-exit publication retires the old list without dropping working copies",
+          listed(session) is None and os.path.isfile(manual)
+          and any(name.startswith("closed-") for name in os.listdir(session)))
+    new_process()
+notices.clear(); restore_now()
+check("a completed background job never produces a crash notice", labels() == ["Untitled"] and not notices)
 
 # --- 10. Blender's own unsaved flag, set without an undo step -----------------------------
 bpy.ops.wm.read_homefile(use_empty=False)

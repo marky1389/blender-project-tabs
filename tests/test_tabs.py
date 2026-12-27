@@ -162,9 +162,9 @@ bpy.ops.project_tabs.switch(tab_id=tabC.tab_id)
 time.sleep(0.01); shutil.copy(C, A); hA = sha(A)   # replaced again, now behind unsaved work
 r = bpy.ops.project_tabs.switch(tab_id=tabA.tab_id)
 check("unsaved tab is set aside, newer file opens, nothing overwritten",
-      r == {"FINISHED"} and labels() == ["Untitled*", "alpha", "Recovery · alpha", "gamma"] and bpy.data.filepath == A
+      r == {"FINISHED"} and labels() == ["Untitled*", "alpha", "Conflict · alpha", "gamma"] and bpy.data.filepath == A
       and bpy.data.objects["Cube"].location.x == 3.0 and sha(A) == hA and os.path.isfile(tabA.draft_path), labels())
-check("recovery tab reports how to recover instead of loading", "CANCELLED" in bpy.ops.project_tabs.switch("EXEC_DEFAULT", tab_id=tabA.tab_id) and bpy.data.filepath == A)
+check("conflict tab reports how to recover instead of loading", "CANCELLED" in bpy.ops.project_tabs.switch("EXEC_DEFAULT", tab_id=tabA.tab_id) and bpy.data.filepath == A)
 
 # --- cleanup of working copies
 session = pt._draft_directory
